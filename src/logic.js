@@ -411,12 +411,12 @@
   }
 
   // Minutes from 00:00. 24:00 is allowed for an end time only.
-  function parseTimeMinutes(s, { allowMidnight = false } = {}) {
+  function parseTimeMinutes(s, { allowMidnight = false, step = TIME_STEP } = {}) {
     if (typeof s !== 'string') return null;
     const m = TIME_RE.exec(s);
     if (!m) return null;
     const h = +m[1], min = +m[2];
-    if (min % TIME_STEP !== 0) return null;
+    if (min % step !== 0) return null;
     if (h === 24 && min === 0) return allowMidnight ? 24 * 60 : null;
     if (h < 0 || h > 23 || min < 0 || min > 59) return null;
     return h * 60 + min;
@@ -455,11 +455,24 @@
   }
 
   function placedHours(schedule) {
-    return roundHours((schedule.windows || []).reduce((acc, w) => acc + windowHours(w.start, w.end), 0));
+    return roundHours((schedule.windows || []).reduce((acc, w) => acc + windowStudyHours(w), 0));
   }
 
-  function validateWeeklyHours(hours) {
-    const h = typeof hours === 'string' && hours.trim() === '' ? NaN : Number(hours);
+  // A plan's own target, or (with no target set) the hours its windows add up to.
+  function effectiveWeeklyHours(schedule) {
+    return schedule.weeklyHours == null ? placedHours(schedule) : schedule.weeklyHours;
+  }
+
+  function isAutoTarget(schedule) {
+    return schedule.weeklyHours == null;
+  }
+
+  // With { optional: true }, a blank value means "no target": value is null and
+  // the weekly hours come from the scheduled windows instead.
+  function validateWeeklyHours(hours, { optional = false } = {}) {
+    const blank = hours == null || (typeof hours === 'string' && hours.trim() === '');
+    if (blank && optional) return { ok: true, value: null };
+    const h = blank ? NaN : Number(hours);
     if (!Number.isFinite(h)) return { ok: false, error: 'Enter the number of hours.' };
     if (h <= 0) return { ok: false, error: 'Hours must be more than 0.' };
     if (h > 168) return { ok: false, error: 'A week only has 168 hours.' };
@@ -481,33 +494,231 @@
 
   // True if `next` overlaps an existing window on the same day of this schedule.
   function windowConflicts(windows, next, exceptId) {
-    return (windows || []).some((w) => w.id !== exceptId && windowsOverlap(w, next));
+    return (windows || []).some((w) => (exceptId == null || w.id !== exceptId) && windowsOverlap(w, next));
+  }
+
+  // "13:30" -> "1:30pm", "16:00" -> "4pm", "00:00" / "24:00" -> "12am".
+  function formatClock12(hhmm) {
+    const m = parseTimeMinutes(hhmm, { allowMidnight: true });
+    if (m == null) return String(hhmm);
+    const h24 = Math.floor(m / 60) % 24;
+    const min = m % 60;
+    const h12 = h24 % 12 || 12;
+    return `${h12}${min ? `:${pad2(min)}` : ''}${h24 < 12 ? 'am' : 'pm'}`;
+  }
+
+  // Calendar-style range: "1–4:30pm" when both ends share am/pm, else "11am–1pm".
+  function formatTimeRange(start, end) {
+    const a = formatClock12(start);
+    const b = formatClock12(end);
+    const sa = a.slice(-2);
+    return sa === b.slice(-2) ? `${a.slice(0, -2)}–${b}` : `${a}–${b}`;
+  }
+
+  // Change one end of a window and keep it valid: moving the start to or past
+  // the end pushes the end out (keeping the length); moving the end to or before
+  // the start pulls the start back. Clamped to 00:00–24:00.
+  function adjustWindow(win, kind, value) {
+    const a = parseTimeMinutes(win.start);
+    const b = parseTimeMinutes(win.end, { allowMidnight: true });
+    const len = a != null && b != null && b > a ? b - a : 60;
+    if (kind === 'start') {
+      const s = parseTimeMinutes(value);
+      if (s == null) return null;
+      let e = b == null ? s + len : b;
+      if (e <= s) e = Math.min(s + len, 24 * 60);
+      return { start: formatClock(s), end: formatClock(e) };
+    }
+    const e = parseTimeMinutes(value, { allowMidnight: true });
+    if (e == null || e === 0) return null;
+    let s = a == null ? e - len : a;
+    if (s >= e) s = Math.max(e - len, 0);
+    return { start: formatClock(s), end: formatClock(e) };
+  }
+
+  // ---------- Breaks inside a scheduled window ----------
+  // A break is { start: "HH:MM" (5-minute steps), minutes }. It must sit fully
+  // inside its window (not touching either edge) and not overlap another break.
+
+  const BREAK_STEP = 5;
+  const BREAK_LENGTHS = [5, 10, 15, 20, 30];
+
+  function breakRange(b) {
+    const s = parseTimeMinutes(b && b.start, { step: BREAK_STEP });
+    const len = Number(b && b.minutes);
+    if (s == null || !Number.isInteger(len) || len <= 0 || len % BREAK_STEP !== 0) return null;
+    return [s, s + len];
+  }
+
+  function breakMinutes(win) {
+    return (win.breaks || []).reduce((acc, b) => acc + (Number(b.minutes) || 0), 0);
+  }
+
+  // Time actually spent working in a window: its length minus its breaks.
+  function windowStudyHours(win) {
+    return roundHours(Math.max(windowHours(win.start, win.end) - breakMinutes(win) / 60, 0));
+  }
+
+  // 3.1667 -> "3h 10m", 2 -> "2h", 0.5 -> "30m".
+  function formatDuration(hours) {
+    const total = Math.round(Number(hours) * 60);
+    const h = Math.floor(total / 60);
+    const m = total % 60;
+    if (!h) return `${m}m`;
+    return m ? `${h}h ${m}m` : `${h}h`;
+  }
+
+  // Checks a window's breaks; on success value is the breaks sorted by start.
+  function validateBreaks(win, breaks) {
+    const a = parseTimeMinutes(win.start);
+    const b = parseTimeMinutes(win.end, { allowMidnight: true });
+    if (a == null || b == null) return { ok: false, error: 'The time window is invalid.' };
+    if (!Array.isArray(breaks)) return { ok: false, error: 'Breaks must be a list.' };
+    const ranges = [];
+    for (const br of breaks) {
+      const r = breakRange(br);
+      if (!r) return { ok: false, error: 'A break has an invalid time or length.' };
+      if (r[0] <= a || r[1] >= b) return { ok: false, error: 'A break has to fit inside the time window.' };
+      ranges.push({ r, value: { start: formatClock(r[0]), minutes: r[1] - r[0] } });
+    }
+    ranges.sort((x, y) => x.r[0] - y.r[0]);
+    for (let i = 1; i < ranges.length; i++) {
+      if (ranges[i].r[0] < ranges[i - 1].r[1]) return { ok: false, error: 'Two breaks overlap.' };
+    }
+    return { ok: true, value: ranges.map((x) => x.value) };
+  }
+
+  // Keeps the breaks that still fit after a window's times change (earliest win).
+  function fitBreaks(win, breaks) {
+    const kept = [];
+    const sorted = [...(breaks || [])].sort((x, y) => (x.start < y.start ? -1 : 1));
+    for (const br of sorted) {
+      if (validateBreaks(win, [...kept, br]).ok) kept.push({ start: br.start, minutes: br.minutes });
+    }
+    return kept;
+  }
+
+  // Breaks for a window whose times changed from `from` to `to`. If the whole
+  // window slid (same length), its breaks slide with it; otherwise they stay
+  // put. Either way, breaks that no longer fit are dropped.
+  function moveBreaks(from, to, breaks) {
+    const fa = parseTimeMinutes(from.start);
+    const fb = parseTimeMinutes(from.end, { allowMidnight: true });
+    const ta = parseTimeMinutes(to.start);
+    const tb = parseTimeMinutes(to.end, { allowMidnight: true });
+    let list = breaks || [];
+    if ([fa, fb, ta, tb].every((x) => x != null) && fb - fa === tb - ta && ta !== fa) {
+      const d = ta - fa;
+      list = list.map((b) => ({ start: formatClock(parseTimeMinutes(b.start, { step: BREAK_STEP }) + d), minutes: b.minutes }));
+    }
+    return fitBreaks(to, list);
+  }
+
+  // Offsets (minutes) offered for shifting a whole window.
+  const SHIFT_OFFSETS = [-180, -120, -90, -60, -45, -30, -15, 15, 30, 45, 60, 90, 120, 180];
+
+  // -90 -> "-1h 30m", 45 -> "+45m".
+  function formatOffset(minutes) {
+    const sign = minutes < 0 ? '-' : '+';
+    return `${sign}${formatDuration(Math.abs(minutes) / 60)}`;
+  }
+
+  // Move a whole window (start, end and its breaks) by `delta` minutes.
+  // Returns { start, end, breaks }, or null if it would leave the day or the
+  // offset isn't on the 15-minute grid.
+  function shiftWindow(win, delta) {
+    const a = parseTimeMinutes(win.start);
+    const b = parseTimeMinutes(win.end, { allowMidnight: true });
+    const d = Number(delta);
+    if (a == null || b == null || !Number.isInteger(d) || d % TIME_STEP !== 0) return null;
+    if (a + d < 0 || b + d > 24 * 60) return null;
+    const breaks = (win.breaks || []).map((br) => ({
+      start: formatClock(parseTimeMinutes(br.start, { step: BREAK_STEP }) + d),
+      minutes: br.minutes,
+    }));
+    return { start: formatClock(a + d), end: formatClock(b + d), breaks };
+  }
+
+  // Where a new break of `minutes` could go: on the hour mark from the start
+  // first (after 1h, 2h, ...), else anywhere free. null if nothing fits.
+  function suggestBreak(win, minutes = 10) {
+    const a = parseTimeMinutes(win.start);
+    const b = parseTimeMinutes(win.end, { allowMidnight: true });
+    if (a == null || b == null) return null;
+    const tryAt = (t) => {
+      const br = { start: formatClock(t), minutes };
+      return validateBreaks(win, [...(win.breaks || []), br]).ok ? br : null;
+    };
+    for (let t = a + 60; t < b; t += 60) {
+      const br = tryAt(t);
+      if (br) return br;
+    }
+    for (let t = a + BREAK_STEP; t < b; t += BREAK_STEP) {
+      const br = tryAt(t);
+      if (br) return br;
+    }
+    return null;
+  }
+
+  // Start times a break can take inside a window (5-minute steps).
+  function breakStartChoices(win) {
+    const a = parseTimeMinutes(win.start);
+    const b = parseTimeMinutes(win.end, { allowMidnight: true });
+    const out = [];
+    if (a == null || b == null) return out;
+    for (let t = a + BREAK_STEP; t + BREAK_STEP < b; t += BREAK_STEP) out.push(formatClock(t));
+    return out;
+  }
+
+  // Swap everything planned on weekday a with weekday b, across every plan.
+  // Each day's windows were already overlap-free, so the result is too.
+  function swapWeekdays(schedules, a, b) {
+    return (schedules || []).map((s) => ({
+      ...s,
+      windows: (s.windows || []).map((w) => {
+        if (w.weekday === a) return { ...w, weekday: b };
+        if (w.weekday === b) return { ...w, weekday: a };
+        return w;
+      }),
+    }));
   }
 
   function schedulesForGoal(schedules, goalId) {
     return (schedules || []).filter((s) => s.goalId === goalId);
   }
 
+  // A window's OR options: other goals you could do in that time instead of
+  // its own goal. The hours count once, towards the window's own goal.
+  function windowOptions(win) {
+    return Array.isArray(win.options) ? win.options : [];
+  }
+
+  // goalId narrows to one goal: its own windows, plus other goals' windows that
+  // list it as an OR option (marked optional, with 0 hours so totals for that
+  // goal only count time that's definitely its own).
   function plannedItems(data, date, goalId) {
     const wd = isoWeekday(date);
-    const list = goalId
-      ? (data.schedules || []).filter((s) => s.goalId === goalId)
-      : (data.schedules || []);
     const items = [];
-    for (const s of list) {
+    for (const s of data.schedules || []) {
       const goal = (data.goals || []).find((g) => g.id === s.goalId);
       if (!goal) continue;
       for (const w of s.windows || []) {
         if (w.weekday !== wd) continue;
+        const options = windowOptions(w);
+        const optional = !!goalId && s.goalId !== goalId;
+        if (optional && !options.includes(goalId)) continue;
         items.push({
           kind: 'plan',
           id: w.id,
           scheduleId: s.id,
           goalId: s.goalId,
+          options,
+          optional,
           date,
           start: w.start,
           end: w.end,
-          hours: windowHours(w.start, w.end),
+          hours: optional ? 0 : windowStudyHours(w),
+          breaks: w.breaks || [],
           weekday: w.weekday,
         });
       }
@@ -529,7 +740,7 @@
         : (data.schedules || []);
       for (const s of list) {
         for (const w of s.windows || []) {
-          if (w.weekday === wd) hours += windowHours(w.start, w.end);
+          if (w.weekday === wd) hours += windowStudyHours(w);
         }
       }
       if (hours) out[wd] = roundHours(hours);
@@ -539,6 +750,19 @@
 
   function plannedHoursOn(data, iso, goalId) {
     return sumHours(plannedItems(data, iso, goalId));
+  }
+
+  // The plan is the same every week, so one week sums it up.
+  function plannedWeekSummary(data, goalId) {
+    const days = plannedDailyTotals(data, goalId);
+    const list = goalId
+      ? (data.schedules || []).filter((s) => s.goalId === goalId)
+      : (data.schedules || []);
+    return {
+      hours: roundHours(Object.values(days).reduce((acc, h) => acc + h, 0)),
+      daysPlanned: Object.keys(days).length,
+      weeklyHours: roundHours(list.reduce((acc, s) => acc + effectiveWeeklyHours(s), 0)),
+    };
   }
 
   function plannedMonthSummary(data, year, month0, goalId) {
@@ -555,8 +779,43 @@
     const list = goalId
       ? (data.schedules || []).filter((s) => s.goalId === goalId)
       : (data.schedules || []);
-    const weeklyHours = roundHours(list.reduce((acc, s) => acc + Number(s.weeklyHours || 0), 0));
+    const weeklyHours = roundHours(list.reduce((acc, s) => acc + effectiveWeeklyHours(s), 0));
     return { hours, daysPlanned, weeklyHours };
+  }
+
+  // ---------- Desktop widget: ticking off planned windows ----------
+
+  // The entry a window was ticked off with on a date, if any.
+  function windowEntry(entries, windowId, date) {
+    return (entries || []).find((e) => e.windowId === windowId && e.date === date) || null;
+  }
+
+  // A day's planned windows (archived goals left out), each with the entry it
+  // was logged with, plus planned vs logged totals. Breaks are already taken
+  // off each window's hours.
+  function widgetDay(data, date) {
+    const live = new Set((data.goals || []).filter((g) => !g.archived).map((g) => g.id));
+    const items = plannedItems(data, date)
+      .filter((it) => live.has(it.goalId))
+      .map((it) => ({ ...it, options: it.options.filter((id) => live.has(id)), entry: windowEntry(data.entries, it.id, date) }));
+    return {
+      items,
+      planned: sumHours(items),
+      logged: roundHours(items.reduce((acc, it) => acc + (it.entry ? it.entry.hours : 0), 0)),
+    };
+  }
+
+  // The entry fields for ticking off a planned window, logged to goalId (the
+  // window's own goal or one of its OR options).
+  function windowLogEntry(item, goalId) {
+    return {
+      goalId: goalId || item.goalId,
+      subgoalId: null,
+      windowId: item.id,
+      date: item.date,
+      hours: item.hours,
+      description: `Planned session, ${formatTimeRange(item.start, item.end)}`,
+    };
   }
 
   // ---------- Goals: sub-goals and linked solves ----------
@@ -697,7 +956,7 @@
       if (!goalIds.has(s.goalId)) continue; // goal gone: drop the plan
       if (scheduledGoals.has(s.goalId)) return fail('A goal can only have one weekly plan.');
       scheduledGoals.add(s.goalId);
-      const hoursRes = validateWeeklyHours(s.weeklyHours);
+      const hoursRes = validateWeeklyHours(s.weeklyHours, { optional: true });
       if (!hoursRes.ok) return fail(`Schedule "${s.id}" has invalid weekly hours.`);
       if (!Array.isArray(s.windows)) return fail(`Schedule "${s.id}" has invalid windows.`);
       const winIds = new Set();
@@ -708,7 +967,14 @@
         winIds.add(w.id);
         const wr = validateWindow({ weekday: w.weekday, start: w.start, end: w.end });
         if (!wr.ok) return fail(`Schedule "${s.id}" has an invalid time window.`);
-        const next = { id: w.id, weekday: wr.value.weekday, start: wr.value.start, end: wr.value.end };
+        const br = validateBreaks(w, w.breaks === undefined ? [] : w.breaks);
+        if (!br.ok) return fail(`Schedule "${s.id}" has an invalid break: ${br.error}`);
+        if (w.options !== undefined && !Array.isArray(w.options)) return fail(`Schedule "${s.id}" has invalid options.`);
+        // OR options: other existing goals, once each; deleted goals drop out.
+        const options = [...new Set(windowOptions(w))].filter((id) => id !== s.goalId && goalIds.has(id));
+        const next = {
+          id: w.id, weekday: wr.value.weekday, start: wr.value.start, end: wr.value.end, breaks: br.value, options,
+        };
         if (windowConflicts(windows, next)) return fail(`Schedule "${s.id}" has overlapping windows.`);
         windows.push(next);
       }
@@ -737,6 +1003,8 @@
           date: e.date,
           hours: e.hours,
           description: e.description,
+          // Set when the entry came from ticking off a planned window.
+          windowId: typeof e.windowId === 'string' && e.windowId ? e.windowId : null,
           createdAt: typeof e.createdAt === 'string' ? e.createdAt : '',
         })),
         problems: problems.map((p) => ({
@@ -771,7 +1039,10 @@
     subgoalTotals, goalSummary, timeItems, validateSubgoalName,
     catalogUrl, catalogLabel, searchCatalog, isHttpUrl,
     WEEKDAYS_MON, isoWeekday, parseTimeMinutes, formatClock, timeChoices, windowHours,
-    windowsOverlap, placedHours, validateWeeklyHours, validateWindow, windowConflicts,
-    schedulesForGoal, plannedItems, plannedDailyTotals, plannedHoursOn, plannedMonthSummary,
+    windowsOverlap, formatClock12, formatTimeRange, adjustWindow, swapWeekdays,
+    BREAK_LENGTHS, breakMinutes, windowStudyHours, formatDuration, validateBreaks, fitBreaks, moveBreaks, suggestBreak,
+    SHIFT_OFFSETS, formatOffset, shiftWindow, windowOptions, breakStartChoices, placedHours, effectiveWeeklyHours, isAutoTarget, validateWeeklyHours, validateWindow, windowConflicts,
+    schedulesForGoal, plannedItems, plannedDailyTotals, plannedHoursOn, plannedMonthSummary, plannedWeekSummary,
+    windowEntry, widgetDay, windowLogEntry,
   };
 });

@@ -14,6 +14,7 @@ const ICONS = {
   external: '<path d="M14 5h5v5"/><path d="M19 5l-8 8"/><path d="M18 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4"/>',
   prev: '<path d="M15 18l-6-6 6-6"/>',
   next: '<path d="M9 6l6 6-6 6"/>',
+  cup: '<path d="M5 9h11v5a4 4 0 0 1-4 4H9a4 4 0 0 1-4-4V9z"/><path d="M16 10h1.5a2.5 2.5 0 0 1 0 5H16"/><path d="M8 3.5v2M11 3.5v2M14 3.5v2"/>',
 };
 
 function icon(name) {
@@ -49,8 +50,9 @@ const state = {
   expanded: new Set(),
   today: L.todayLocal(),
   // goal: goal id or '' for all; part: '' for the whole goal, or one piece of it (see calParts).
-  // mode: 'logged' (hours you recorded) or 'targeted' (the weekly plan).
-  cal: { year: today0.getFullYear(), month: today0.getMonth(), goal: '', part: '', selected: L.todayLocal(), mode: 'logged' },
+  cal: { year: today0.getFullYear(), month: today0.getMonth(), goal: '', part: '', selected: L.todayLocal() },
+  // The Planner: the weekly plan as one Monday–Sunday week.
+  planner: { goal: '' },
   planDays: {},     // scheduleId -> selected weekday chips (0=Mon)
   windowDraft: {},  // scheduleId -> { start, end }
   expandedSolves: new Set(),  // track ids showing every solve
@@ -65,6 +67,8 @@ const el = {
   viewSchedule: document.getElementById('view-schedule'),
   scheduleRoot: document.getElementById('schedule-root'),
   viewCalendar: document.getElementById('view-calendar'),
+  viewPlanner: document.getElementById('view-planner'),
+  plannerRoot: document.getElementById('planner-root'),
   newGoalForm: document.getElementById('new-goal-form'),
   newGoalInput: document.getElementById('new-goal-input'),
   newGoalError: document.getElementById('new-goal-error'),
@@ -119,6 +123,7 @@ function render() {
   if (state.view === 'goals') renderGoals();
   else if (state.view === 'schedule') renderSchedule();
   else if (state.view === 'calendar') renderCalendar();
+  else if (state.view === 'planner') renderPlanner();
   else renderPractice(state.view);
 
   if (activeKey) focusKey(activeKey);
@@ -306,7 +311,7 @@ function selectedDays(sid) {
 
 function timeOptions(kind, selected) {
   return L.timeChoices(kind)
-    .map((t) => `<option value="${t}"${t === selected ? ' selected' : ''}>${t}</option>`)
+    .map((t) => `<option value="${t}"${t === selected ? ' selected' : ''}>${t === '24:00' ? 'Midnight' : L.formatClock12(t)}</option>`)
     .join('');
 }
 
@@ -323,7 +328,10 @@ function renderSchedule() {
         <h2>Weekly plan</h2>
         <p>Set target hours and the days and times you want to work.</p>
       </div>
-      <button type="button" class="btn btn-primary" data-action="plan-new" data-key="plan-new">${icon('plus')}Plan a goal</button>
+      <div class="plan-toolbar-actions">
+        ${plans.length ? '<button type="button" class="btn" data-action="swap-days" data-key="plan-swap">Swap days</button>' : ''}
+        <button type="button" class="btn btn-primary" data-action="plan-new" data-key="plan-new">${icon('plus')}Plan a goal</button>
+      </div>
     </div>
     ${plans.length
       ? `<div class="plan-list">${cards}</div>`
@@ -336,7 +344,11 @@ function renderSchedule() {
 function planCard(s) {
   const goal = goalById(s.goalId);
   const placed = L.placedHours(s);
-  const over = placed > s.weeklyHours;
+  const auto = L.isAutoTarget(s);
+  const over = !auto && placed > s.weeklyHours;
+  const placedText = auto
+    ? `${L.formatDuration(placed)} / week from your schedule`
+    : `${L.formatDuration(placed)} placed of ${L.formatHours(s.weeklyHours)} h target`;
   const days = selectedDays(s.id);
   const draft = draftFor(s.id);
   const byDay = new Map();
@@ -358,10 +370,34 @@ function planCard(s) {
       <ul class="win-list">
         ${byDay.get(wd).map((w) => `
           <li class="win">
-            <span class="win-range">${esc(w.start)} – ${esc(w.end)}</span>
-            <span class="win-hours">${L.formatHours(L.windowHours(w.start, w.end))}h</span>
+            <span class="win-range">
+              <select class="win-time" data-win-edit="start" data-id="${s.id}" data-win="${w.id}" data-key="wstart-${w.id}"
+                title="Change start time" aria-label="Start time, ${L.WEEKDAYS_MON[wd]}">${timeOptions('start', w.start)}</select>
+              <span aria-hidden="true">–</span>
+              <select class="win-time" data-win-edit="end" data-id="${s.id}" data-win="${w.id}" data-key="wend-${w.id}"
+                title="Change end time" aria-label="End time, ${L.WEEKDAYS_MON[wd]}">${timeOptions('end', w.end)}</select>
+            </span>
+            <span class="win-hours" title="${w.breaks && w.breaks.length ? `Study time after ${L.breakMinutes(w)} min of breaks` : 'Study time'}">${L.formatDuration(L.windowStudyHours(w))}</span>
+            <select class="win-shift" data-win-shift="1" data-id="${s.id}" data-win="${w.id}" data-key="wshift-${w.id}"
+              title="Move this whole window, breaks included" aria-label="Shift ${L.WEEKDAYS_MON[wd]} ${esc(L.formatTimeRange(w.start, w.end))} earlier or later">${shiftOptions(w)}</select>
+            <button type="button" class="btn btn-ghost btn-sm win-break-btn" data-action="win-add-break" data-id="${s.id}" data-win="${w.id}"
+              data-key="addbr-${w.id}" title="Add a break inside this window">${icon('cup')}Break</button>
+            ${orPicker(s, w, wd)}
             <button type="button" class="icon-btn danger" data-action="plan-del-win" data-id="${s.id}" data-win="${w.id}"
               data-key="delwin-${w.id}" title="Remove window" aria-label="Remove ${esc(w.start)} to ${esc(w.end)} on ${L.WEEKDAYS_MON[wd]}">${icon('trash')}</button>
+            ${L.windowOptions(w).length ? `
+            <ul class="win-opts" aria-label="Or options">
+              ${L.windowOptions(w).map(goalById).filter(Boolean).map((g) => `
+                <li class="win-opt">
+                  <span class="opt-or">or</span><span class="win-opt-name">${esc(g.name)}</span>
+                  <button type="button" class="icon-btn danger" data-action="win-del-opt" data-id="${s.id}" data-win="${w.id}" data-goal="${g.id}"
+                    data-key="delopt-${w.id}-${g.id}" title="Remove option" aria-label="Remove ${esc(g.name)} as an option">${icon('trash')}</button>
+                </li>`).join('')}
+            </ul>` : ''}
+            ${(w.breaks || []).length ? `
+            <ul class="win-breaks" aria-label="Breaks">
+              ${w.breaks.map((b, i) => breakRow(w, b, i, { id: s.id, win: w.id })).join('')}
+            </ul>` : ''}
           </li>`).join('')}
       </ul>
     </div>`).join('');
@@ -376,12 +412,14 @@ function planCard(s) {
       <div class="plan-head">
         <div>
           <h3 class="plan-name">${esc(goal.name)}</h3>
-          <p class="plan-placed${over ? ' over' : ''}">${L.formatHours(placed)} h placed of ${L.formatHours(s.weeklyHours)} h</p>
+          <p class="plan-placed${over ? ' over' : ''}">${placedText}</p>
         </div>
         <div class="plan-hours-field">
           <label for="wh-${s.id}">Target</label>
           <input id="wh-${s.id}" type="number" min="0.25" max="168" step="0.25" inputmode="decimal"
-            value="${esc(s.weeklyHours)}" data-plan-hours="${s.id}" data-key="hours-${s.id}">
+            value="${auto ? '' : esc(s.weeklyHours)}" placeholder="${auto ? `Auto (${L.formatHours(placed)})` : ''}"
+            title="Leave blank to use the hours from your schedule"
+            data-plan-hours="${s.id}" data-key="hours-${s.id}">
           <span class="unit">h / week</span>
         </div>
       </div>
@@ -409,7 +447,7 @@ function openPlanForm() {
 
   const form = openModal(`
     <h2 id="modal-title">Plan a goal</h2>
-    <p class="modal-sub">Use an existing goal or create a new one. Then set how many hours you want this week.</p>
+    <p class="modal-sub">Use an existing goal or create a new one. Set a weekly hour target, or leave it blank and the hours will come from the times you schedule.</p>
     <div class="field">
       <label for="f-plan-goal">Goal</label>
       <select id="f-plan-goal" name="goal">
@@ -423,8 +461,8 @@ function openPlanForm() {
       <p class="field-error" data-error-for="name"></p>
     </div>
     <div class="field">
-      <label for="f-plan-hours">Hours per week</label>
-      <input id="f-plan-hours" name="hours" type="number" min="0.25" max="168" step="0.25" inputmode="decimal" placeholder="e.g. 10" required>
+      <label for="f-plan-hours">Hours per week <span class="optional">Optional</span></label>
+      <input id="f-plan-hours" name="hours" type="number" min="0.25" max="168" step="0.25" inputmode="decimal" placeholder="Blank = work it out from my schedule">
       <p class="field-error" data-error-for="hours"></p>
     </div>
     <div class="modal-actions">
@@ -433,7 +471,7 @@ function openPlanForm() {
     </div>`, {
     initialFocus: '#f-plan-hours',
     onSubmit(f) {
-      const hoursRes = L.validateWeeklyHours(f.elements.hours.value);
+      const hoursRes = L.validateWeeklyHours(f.elements.hours.value, { optional: true });
       setFieldError(f, 'hours', hoursRes.ok ? '' : hoursRes.error);
       const existing = f.elements.goal.value;
       let goalId = existing || null;
@@ -498,7 +536,7 @@ function addWindowsToSelected(sid) {
   let added = 0;
   let skipped = 0;
   for (const day of days) {
-    const next = { id: newId('w'), weekday: day, start: wr.value.start, end: wr.value.end };
+    const next = { id: newId('w'), weekday: day, start: wr.value.start, end: wr.value.end, breaks: [], options: [] };
     if (L.windowConflicts(s.windows, next)) skipped++;
     else {
       s.windows.push(next);
@@ -518,15 +556,186 @@ function addWindowsToSelected(sid) {
 function setPlanHours(sid, raw) {
   const s = scheduleById(sid);
   if (!s) return;
-  const res = L.validateWeeklyHours(raw);
+  // Blank clears the target, so the weekly hours follow the schedule.
+  const res = L.validateWeeklyHours(raw, { optional: true });
   if (!res.ok) {
     toast(res.error, 'error');
     render();
     return;
   }
+  if (res.value === s.weeklyHours) return;
   s.weeklyHours = res.value;
   commit();
 }
+
+// Remember the Start/End picks so "Add to selected days" uses them and they
+// survive re-renders (e.g. toggling a day chip).
+function setDraftTime(sid, kind, value) {
+  // Keep the window valid: moving one end past the other drags it along.
+  state.windowDraft[sid] = L.adjustWindow(draftFor(sid), kind, value) || draftFor(sid);
+  render();
+}
+
+// Change the start or end of a window that's already on the plan.
+function updateWindow(sid, wid, kind, value) {
+  const s = scheduleById(sid);
+  const w = s && s.windows.find((x) => x.id === wid);
+  if (!w) return;
+  const next = L.adjustWindow(w, kind, value);
+  if (!next) {
+    render();
+    return;
+  }
+  if (L.windowConflicts(s.windows, { ...w, ...next }, w.id)) {
+    toast(`That overlaps another window on ${L.WEEKDAYS_MON[w.weekday]}.`, 'error');
+    render();
+    return;
+  }
+  const before = (w.breaks || []).length;
+  w.breaks = L.moveBreaks(w, next, w.breaks);
+  w.start = next.start;
+  w.end = next.end;
+  commit();
+  const dropped = before - w.breaks.length;
+  if (dropped) toast(`Removed ${plural(dropped, 'break')} that no longer fit`);
+}
+
+// ---------- Breaks inside a window ----------
+
+// "Shift…" picker for moving a whole window (times + breaks). Offsets that
+// would push it out of the day are disabled.
+function shiftOptions(win) {
+  return `<option value="" selected>Shift…</option>${L.SHIFT_OFFSETS
+    .map((m) => `<option value="${m}"${L.shiftWindow(win, m) ? '' : ' disabled'}>${L.formatOffset(m)}</option>`)
+    .join('')}`;
+}
+
+// "Or…" picker: add another goal as an option for this window's time.
+// Always rendered (disabled when every goal is already on it) so the rows'
+// columns stay lined up.
+function orPicker(s, w, wd) {
+  const taken = new Set([s.goalId, ...L.windowOptions(w)]);
+  const choices = state.data.goals.filter((g) => !g.archived && !taken.has(g.id));
+  return `
+    <select class="win-or" data-win-or="1" data-id="${s.id}" data-win="${w.id}" data-key="wor-${w.id}"${choices.length ? '' : ' disabled'}
+      title="${choices.length ? 'Add another goal you could do in this time instead' : 'Every goal is already an option here'}"
+      aria-label="Add an or option to ${L.WEEKDAYS_MON[wd]} ${esc(L.formatTimeRange(w.start, w.end))}">
+      <option value="" selected>Or…</option>
+      ${choices.map((g) => `<option value="${g.id}">${esc(g.name)}</option>`).join('')}
+    </select>`;
+}
+
+function addWindowOption(sid, wid, goalId) {
+  const s = scheduleById(sid);
+  const w = windowFor(sid, wid);
+  if (!w || !goalById(goalId) || goalId === s.goalId) return;
+  w.options = [...new Set([...L.windowOptions(w), goalId])];
+  commit();
+  focusKey(`wor-${w.id}`);
+}
+
+function shiftScheduleWindow(sid, wid, delta) {
+  const s = scheduleById(sid);
+  const w = windowFor(sid, wid);
+  if (!w) return;
+  const moved = L.shiftWindow(w, delta);
+  if (!moved) {
+    toast('That would move it past the start or end of the day.', 'error');
+    render();
+    return;
+  }
+  if (L.windowConflicts(s.windows, { ...w, ...moved }, w.id)) {
+    toast(`That overlaps another window on ${L.WEEKDAYS_MON[w.weekday]}.`, 'error');
+    render();
+    return;
+  }
+  const from = L.formatTimeRange(w.start, w.end);
+  Object.assign(w, moved);
+  commit();
+  toast(`Moved ${from} to ${L.formatTimeRange(w.start, w.end)}`);
+}
+
+function breakStartOptions(win, selected) {
+  return L.breakStartChoices(win)
+    .map((t) => `<option value="${t}"${t === selected ? ' selected' : ''}>${L.formatClock12(t)}</option>`)
+    .join('');
+}
+
+function breakLengthOptions(selected) {
+  return L.BREAK_LENGTHS
+    .map((m) => `<option value="${m}"${m === selected ? ' selected' : ''}>${m} min</option>`)
+    .join('');
+}
+
+// One editable break. `ref` holds the data-* that say which window it's in
+// (Schedule tab); in the Planner dialog it's null and rows are found by index.
+function breakRow(win, b, i, ref) {
+  const where = ref ? `data-id="${ref.id}" data-win="${ref.win}"` : '';
+  const key = ref ? ref.win : 'dlg';
+  return `
+    <li class="br-row">
+      <span class="br-icon" aria-hidden="true">${icon('cup')}</span>
+      <span class="br-label">Break at</span>
+      <select class="br-select" data-br-field="start" data-idx="${i}" ${where} data-key="brs-${key}-${i}" aria-label="Break ${i + 1} start">${breakStartOptions(win, b.start)}</select>
+      <span class="br-label">for</span>
+      <select class="br-select" data-br-field="minutes" data-idx="${i}" ${where} data-key="brm-${key}-${i}" aria-label="Break ${i + 1} length">${breakLengthOptions(b.minutes)}</select>
+      <button type="button" class="icon-btn danger" ${ref ? 'data-action="win-del-break"' : 'data-br-del'} data-idx="${i}" ${where}
+        data-key="brd-${key}-${i}" title="Remove break" aria-label="Remove break ${i + 1}">${icon('trash')}</button>
+    </li>`;
+}
+
+// Apply one field change to a list of breaks; returns { ok, value | error }.
+function changeBreak(win, breaks, i, field, value) {
+  const next = breaks.map((b, j) => (j === i ? { ...b, [field]: field === 'minutes' ? Number(value) : value } : b));
+  return L.validateBreaks(win, next);
+}
+
+function windowFor(sid, wid) {
+  const s = scheduleById(sid);
+  return s ? s.windows.find((x) => x.id === wid) : null;
+}
+
+function addBreak(sid, wid) {
+  const w = windowFor(sid, wid);
+  if (!w) return;
+  const br = L.suggestBreak(w, 10) || L.suggestBreak(w, 5);
+  if (!br) {
+    toast('There\'s no room for another break in this window.');
+    return;
+  }
+  w.breaks = L.validateBreaks(w, [...(w.breaks || []), br]).value;
+  commit();
+  focusKey(`brs-${w.id}-${w.breaks.findIndex((b) => b.start === br.start)}`);
+}
+
+function updateBreak(sid, wid, i, field, value) {
+  const w = windowFor(sid, wid);
+  if (!w) return;
+  const res = changeBreak(w, w.breaks || [], i, field, value);
+  if (!res.ok) {
+    toast(res.error, 'error');
+    render();
+    return;
+  }
+  w.breaks = res.value;
+  commit();
+}
+
+el.scheduleRoot.addEventListener('change', (ev) => {
+  const t = ev.target;
+  if (t.dataset.winOr) {
+    if (t.value) addWindowOption(t.dataset.id, t.dataset.win, t.value);
+  } else if (t.dataset.winShift) {
+    if (t.value) shiftScheduleWindow(t.dataset.id, t.dataset.win, Number(t.value));
+  } else if (t.dataset.brField) updateBreak(t.dataset.id, t.dataset.win, Number(t.dataset.idx), t.dataset.brField, t.value);
+  else if (t.dataset.winEdit) updateWindow(t.dataset.id, t.dataset.win, t.dataset.winEdit, t.value);
+  else if (t.dataset.draft) setDraftTime(t.dataset.id, t.dataset.draft, t.value);
+  else if (t.dataset.planHours) setPlanHours(t.dataset.planHours, t.value);
+});
+
+el.scheduleRoot.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && ev.target.dataset.planHours) ev.target.blur();
+});
 
 async function deletePlan(s) {
   const goal = goalById(s.goalId);
@@ -564,22 +773,17 @@ function calParts(goal) {
 
 function renderCalendar() {
   const { year, month, selected } = state.cal;
-  const targeted = state.cal.mode === 'targeted';
   if (state.cal.goal && !goalById(state.cal.goal)) state.cal.goal = '';
   const goalFilter = state.cal.goal || null;
-  const parts = targeted ? [] : calParts(goalById(goalFilter));
+  const parts = calParts(goalById(goalFilter));
   // Drop a sub-goal filter that no longer applies (deleted, unlinked, or goal changed).
   if (!parts.some((p) => p.value === state.cal.part)) state.cal.part = '';
-  const partFilter = targeted ? null : (state.cal.part || null);
+  const partFilter = state.cal.part || null;
 
-  const items = targeted ? null : L.timeItems(state.data, goalFilter, partFilter);
-  const totals = targeted
-    ? Object.fromEntries(L.monthGrid(year, month).flat().map((c) => [c.date, L.plannedHoursOn(state.data, c.date, goalFilter)]))
-    : L.dailyTotals(items);
-  const summary = targeted
-    ? L.plannedMonthSummary(state.data, year, month, goalFilter)
-    : L.monthSummary(items, year, month);
-  const streak = targeted ? 0 : L.calcStreak(items, state.today);
+  const items = L.timeItems(state.data, goalFilter, partFilter);
+  const totals = L.dailyTotals(items);
+  const summary = L.monthSummary(items, year, month);
+  const streak = L.calcStreak(items, state.today);
   const monthName = L.formatMonthYear(year, month).split(' ')[0];
 
   const goalOptions = state.data.goals
@@ -596,8 +800,7 @@ function renderCalendar() {
     if (!c.inMonth) cls.push('out');
     if (c.date === state.today) cls.push('today');
     if (c.date === selected) cls.push('selected');
-    const empty = targeted ? 'nothing planned' : 'nothing logged';
-    const label = `${L.formatDateLong(c.date)}, ${h ? `${L.formatHours(h)} hours` : empty}`;
+    const label = `${L.formatDateLong(c.date)}, ${h ? `${L.formatHours(h)} hours` : 'nothing logged'}`;
     return `
       <button type="button" class="${cls.join(' ')}" data-action="cal-day" data-date="${c.date}" data-key="day-${c.date}"
         aria-label="${label}" aria-pressed="${c.date === selected}" tabindex="${c.date === tabDate ? 0 : -1}">
@@ -606,20 +809,7 @@ function renderCalendar() {
       </button>`;
   }).join('');
 
-  const stats = targeted
-    ? `<div class="stat">
-        <div class="stat-value">${L.formatHours(summary.hours)}<small>h</small></div>
-        <div class="stat-label">Planned in ${monthName}</div>
-      </div>
-      <div class="stat">
-        <div class="stat-value">${summary.daysPlanned}<small>${summary.daysPlanned === 1 ? 'day' : 'days'}</small></div>
-        <div class="stat-label">Days with a plan</div>
-      </div>
-      <div class="stat">
-        <div class="stat-value">${L.formatHours(summary.weeklyHours)}<small>h</small></div>
-        <div class="stat-label">Target each week</div>
-      </div>`
-    : `<div class="stat">
+  const stats = `<div class="stat">
         <div class="stat-value">${L.formatHours(summary.hours)}<small>h</small></div>
         <div class="stat-label">Logged in ${monthName}</div>
       </div>
@@ -638,10 +828,6 @@ function renderCalendar() {
       <button type="button" class="icon-btn" data-action="cal-prev" data-key="cal-prev" title="Previous month" aria-label="Previous month">${icon('prev')}</button>
       <button type="button" class="icon-btn" data-action="cal-next" data-key="cal-next" title="Next month" aria-label="Next month">${icon('next')}</button>
       <button type="button" class="btn btn-sm" data-action="cal-today" data-key="cal-today">Today</button>
-      <div class="seg" role="tablist" aria-label="Calendar kind">
-        <button type="button" role="tab" data-action="cal-mode" data-mode="logged" data-key="cal-mode-logged" aria-selected="${!targeted}">Logged</button>
-        <button type="button" role="tab" data-action="cal-mode" data-mode="targeted" data-key="cal-mode-targeted" aria-selected="${targeted}">Targeted</button>
-      </div>
       <div class="spacer"></div>
       <label for="cal-goal" class="sr-only">Show goal</label>
       <select id="cal-goal" data-key="cal-goal">
@@ -668,7 +854,7 @@ function renderCalendar() {
           <span>Less</span><i class="l0"></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i><span>More</span>
         </div>
       </div>
-      ${targeted ? targetedDayPanel(selected, goalFilter) : dayPanel(selected, goalFilter, partFilter)}
+      ${dayPanel(selected, goalFilter, partFilter)}
     </div>`;
 }
 
@@ -685,39 +871,6 @@ function solveDayRow(p) {
         <button type="button" class="icon-btn danger" data-action="delete-solve" data-id="${p.id}" data-key="delete-${p.id}" title="Delete solve" aria-label="Delete solve">${icon('trash')}</button>
       </div>
     </li>`;
-}
-
-function planDayRow(it) {
-  const goal = goalById(it.goalId);
-  return `
-    <li class="entry">
-      <div class="entry-hours num">${hoursHtml(it.hours)}</div>
-      <div class="entry-desc">${goal ? `<span class="entry-goal">${esc(goal.name)}</span>` : ''}${esc(it.start)} – ${esc(it.end)}</div>
-    </li>`;
-}
-
-function targetedDayPanel(date, goalFilter) {
-  const dayItems = L.plannedItems(state.data, date, goalFilter);
-  const total = L.sumHours(dayItems);
-  const weekday = L.WEEKDAYS_MON[L.isoWeekday(date)];
-  const summary = dayItems.length
-    ? `${L.formatHours(total)} h across ${plural(dayItems.length, 'window')}`
-    : 'Nothing planned';
-  const body = dayItems.length
-    ? `<ul class="entries">${dayItems.map(planDayRow).join('')}</ul>`
-    : `<p class="empty-note">Nothing planned on ${weekday}s.</p>`;
-
-  return `
-    <aside class="day-panel" aria-label="Plan for ${esc(L.formatDateLong(date))}">
-      <div class="day-panel-head">
-        <h3>${esc(L.formatDateLong(date))}</h3>
-        <p>${summary}</p>
-      </div>
-      ${body}
-      <div class="day-panel-foot">
-        <button type="button" class="btn" data-action="plan-open" data-key="plan-open">Edit weekly plan</button>
-      </div>
-    </aside>`;
 }
 
 function dayPanel(date, goalFilter, partFilter) {
@@ -762,6 +915,502 @@ function shiftMonth(delta) {
   state.cal.month = d.getMonth();
   render();
 }
+
+// ---------- Planner view (the weekly plan as one week) ----------
+
+const WEEKDAYS_LONG = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const GOAL_COLORS = 8;
+
+// Each goal keeps a stable colour (by its position in the goal list).
+function goalColor(goalId) {
+  const i = state.data.goals.findIndex((g) => g.id === goalId);
+  return `gc${Math.max(i, 0) % GOAL_COLORS}`;
+}
+
+// Archived goals stay off the planner unless you filter to one.
+function plannerItems(date, goalFilter) {
+  return L.plannedItems(state.data, date, goalFilter).filter((it) => {
+    const g = goalById(it.goalId);
+    return g && (!g.archived || it.goalId === goalFilter);
+  });
+}
+
+// The goal names on a block: its own goal, then any OR options.
+function blockGoals(goalId, options) {
+  return [goalId, ...(options || [])].map(goalById).filter(Boolean);
+}
+
+function plannerEvent(it, date) {
+  const goal = goalById(it.goalId);
+  const range = L.formatTimeRange(it.start, it.end);
+  const names = blockGoals(it.goalId, it.options).map((g) => g.name);
+  const isOr = names.length > 1;
+  const nameHtml = names.map((n) => esc(n)).join('<i class="ev-or"> or </i>');
+  const nameText = names.join(' or ');
+  const brs = it.breaks || [];
+  const brText = brs.map((b) => `${b.minutes} min at ${L.formatClock12(b.start)}`).join(', ');
+  const brTitle = brs.length ? `\nBreaks: ${brText}\n${L.formatDuration(it.hours)} of work` : '';
+  return `
+    <button type="button" class="ev ${goalColor(it.goalId)}${isOr ? ' ev-choice' : ''}" data-action="pl-edit" data-id="${it.scheduleId}" data-win="${it.id}"
+      data-date="${date}" data-key="ev-${date}-${it.id}" title="${esc(range)}  ${esc(nameText)}${isOr ? '\nDo one of these' : ''}${esc(brTitle)}"
+      aria-label="${esc(range)}, ${isOr ? `one of: ${esc(names.join(', '))}` : esc(goal.name)}${brs.length ? `, ${plural(brs.length, 'break')}: ${esc(brText)}` : ''}. Edit">
+      <span class="ev-time">${esc(range)}</span>
+      <span class="ev-name">${nameHtml}</span>
+      ${brs.length ? `<span class="ev-breaks" aria-hidden="true">${icon('cup')}${brs.length > 1 ? brs.length : ''}</span>` : ''}
+    </button>`;
+}
+
+// The dates of this week, Monday first. The plan repeats weekly, so these only
+// stand in for "every Monday", "every Tuesday" and so on.
+function thisWeek() {
+  const monday = L.addDays(state.today, -L.isoWeekday(state.today));
+  return WEEKDAYS_LONG.map((_, i) => L.addDays(monday, i));
+}
+
+function renderPlanner() {
+  const p = state.planner;
+  if (p.goal && !goalById(p.goal)) p.goal = '';
+  const goalFilter = p.goal || null;
+  const summary = L.plannedWeekSummary(state.data, goalFilter);
+
+  const cells = thisWeek().map((date, wd) => {
+    const items = plannerItems(date, goalFilter);
+    const hours = L.sumHours(items);
+    return `
+      <div class="pl-day${date === state.today ? ' today' : ''}" data-date="${date}">
+        <div class="pl-day-head">
+          <span class="pl-total">${hours ? L.formatDuration(hours) : ''}</span>
+          <button type="button" class="pl-add" data-action="pl-add" data-date="${date}" data-key="pladd-${wd}"
+            title="Add time" aria-label="Add time every ${WEEKDAYS_LONG[wd]}">${icon('plus')}</button>
+        </div>
+        <div class="pl-events">${items.map((it) => plannerEvent(it, date)).join('')}</div>
+      </div>`;
+  }).join('');
+  const todayWd = L.isoWeekday(state.today);
+
+  const planned = new Set((state.data.schedules || []).filter((s) => s.windows.length).map((s) => s.goalId));
+  const legend = state.data.goals
+    .filter((g) => planned.has(g.id) && !g.archived && (!goalFilter || g.id === goalFilter))
+    .map((g) => `<span class="pl-key"><i class="${goalColor(g.id)}"></i>${esc(g.name)}</span>`)
+    .join('');
+
+  const goalOptions = state.data.goals
+    .map((g) => `<option value="${g.id}"${g.id === p.goal ? ' selected' : ''}>${esc(g.name)}${g.archived ? ' (archived)' : ''}</option>`)
+    .join('');
+
+  el.plannerRoot.innerHTML = `
+    <div class="cal-toolbar">
+      <h2 class="cal-month">Every week</h2>
+      <div class="spacer"></div>
+      <label for="pl-goal" class="sr-only">Show goal</label>
+      <select id="pl-goal" data-key="pl-goal">
+        <option value="">All goals</option>
+        ${goalOptions}
+      </select>
+      <button type="button" class="btn btn-sm" data-action="swap-days" data-key="pl-swap">Swap days</button>
+      <button type="button" class="btn btn-primary btn-sm" data-action="pl-add" data-date="${state.today}" data-key="pl-add-top">${icon('plus')}Add time</button>
+    </div>
+
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-value">${L.formatHours(Math.round(summary.hours * 10) / 10)}<small>h</small></div>
+        <div class="stat-label">Planned each week</div>
+      </div>
+      <div class="stat">
+        <div class="stat-value">${summary.daysPlanned}<small>of 7 days</small></div>
+        <div class="stat-label">Days with a plan</div>
+      </div>
+      <div class="stat">
+        <div class="stat-value">${L.formatHours(Math.round(summary.weeklyHours * 10) / 10)}<small>h</small></div>
+        <div class="stat-label">Target each week</div>
+      </div>
+    </div>
+
+    <div class="pl-grid pl-week" role="group" aria-label="Weekly plan">
+      ${DOW.map((d, i) => `<div class="cal-dow${i === todayWd ? ' today' : ''}" aria-hidden="true">${d}</div>`).join('')}
+      ${cells}
+    </div>
+    <div class="pl-foot">
+      <div class="pl-legend">${legend}</div>
+      <p class="pl-hint">This week repeats every week. Click a day to add time, or click a time to change it.</p>
+    </div>`;
+}
+
+// Add a time block (date given), or edit one (scheduleId + windowId). A block
+// is a weekly window, so it shows on that weekday every week.
+function openEventForm({ scheduleId = null, windowId = null, date = state.today }) {
+  const s0 = scheduleId ? scheduleById(scheduleId) : null;
+  const w0 = s0 ? s0.windows.find((w) => w.id === windowId) : null;
+  if (scheduleId && !w0) return;
+  const editing = !!w0;
+
+  const goals = state.data.goals.filter((g) => !g.archived || (s0 && g.id === s0.goalId));
+  const preGoal = editing ? s0.goalId
+    : (goals.some((g) => g.id === state.planner.goal) ? state.planner.goal : (goals[0] ? goals[0].id : ''));
+  const weekday = editing ? w0.weekday : L.isoWeekday(date);
+  const start = editing ? w0.start : '17:00';
+  const end = editing ? w0.end : '18:00';
+
+  const form = openModal(`
+    <h2 id="modal-title">${editing ? 'Edit time' : 'Add time'}</h2>
+    <div class="field">
+      <label for="f-ev-goal">What</label>
+      <select id="f-ev-goal" name="goal">
+        ${goals.map((g) => `<option value="${g.id}"${g.id === preGoal ? ' selected' : ''}>${esc(g.name)}</option>`).join('')}
+        <option value=""${preGoal ? '' : ' selected'}>New goal…</option>
+      </select>
+    </div>
+    <div class="field" id="f-ev-name-field">
+      <label for="f-ev-name">New goal name</label>
+      <input id="f-ev-name" name="name" type="text" maxlength="120" autocomplete="off" placeholder="e.g. Gym, Cooking">
+      <p class="field-error" data-error-for="name"></p>
+    </div>
+    <div class="opt-block">
+      <ul class="opt-list" data-opt-list aria-label="Or options"></ul>
+      <div class="opt-foot">
+        <button type="button" class="btn btn-sm" data-opt-add>${icon('plus')}Or…</button>
+        <span class="field-hint" data-opt-hint></span>
+      </div>
+    </div>
+    <div class="field">
+      <label for="f-ev-day">Every</label>
+      <select id="f-ev-day" name="weekday">
+        ${WEEKDAYS_LONG.map((d, i) => `<option value="${i}"${i === weekday ? ' selected' : ''}>${d}</option>`).join('')}
+      </select>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="f-ev-start">From</label>
+        <select id="f-ev-start" name="start">${timeOptions('start', start)}</select>
+      </div>
+      <div class="field">
+        <label for="f-ev-end">To</label>
+        <select id="f-ev-end" name="end">${timeOptions('end', end)}</select>
+      </div>
+    </div>
+    <div class="shift-row">
+      <label for="f-ev-shift">Move the whole block</label>
+      <select id="f-ev-shift" data-ev-shift title="Shifts the start, end and breaks together"></select>
+    </div>
+    <p class="field-error" data-error-for="end"></p>
+    <div class="field">
+      <div class="field-label">Breaks</div>
+      <ul class="br-list" data-br-list></ul>
+      <div class="br-foot">
+        <button type="button" class="btn btn-sm" data-br-add>${icon('cup')}Add break</button>
+        <span class="field-hint" data-br-summary></span>
+      </div>
+      <p class="field-error" data-error-for="breaks"></p>
+    </div>
+    <div class="modal-actions">
+      ${editing ? '<button type="button" class="btn btn-ghost ev-delete" data-ev-delete>Delete</button>' : ''}
+      <button type="button" class="btn" data-modal-cancel>Cancel</button>
+      <button type="submit" class="btn btn-primary">${editing ? 'Save' : 'Add'}</button>
+    </div>`, {
+    initialFocus: editing ? '#f-ev-start' : '#f-ev-goal',
+    onSubmit(f) {
+      // Validate everything before changing anything.
+      const existing = f.elements.goal.value;
+      let nameRes = null;
+      if (!existing) {
+        nameRes = L.validateGoalName(f.elements.name.value);
+        setFieldError(f, 'name', nameRes.ok ? '' : nameRes.error);
+        if (!nameRes.ok) {
+          f.elements.name.focus();
+          return false;
+        }
+      }
+      const wr = L.validateWindow({ weekday: f.elements.weekday.value, start: f.elements.start.value, end: f.elements.end.value });
+      if (!wr.ok) {
+        setFieldError(f, 'end', wr.errors.end || wr.errors.start || 'Pick a valid time.');
+        return false;
+      }
+      const goalId = existing || newId('g');
+      let target = existing ? scheduleForGoal(existing) : null;
+      const creatingPlan = !target;
+      if (creatingPlan) target = { id: newId('s'), goalId, weeklyHours: null, windows: [] };
+      const br = L.validateBreaks(wr.value, breaks);
+      if (!br.ok) {
+        setFieldError(f, 'breaks', br.error);
+        return false;
+      }
+      const next = {
+        id: editing ? w0.id : newId('w'),
+        weekday: wr.value.weekday,
+        start: wr.value.start,
+        end: wr.value.end,
+        breaks: br.value,
+        options: [...new Set(options)].filter((id) => id !== goalId && goalById(id)),
+      };
+      const clash = target.windows.find((w) => (!editing || w.id !== w0.id) && L.windowsOverlap(w, next));
+      if (clash) {
+        setFieldError(f, 'end', `This goal already has ${L.formatTimeRange(clash.start, clash.end)} on ${WEEKDAYS_LONG[clash.weekday]}s.`);
+        return false;
+      }
+
+      if (!existing) {
+        state.data.goals.unshift({
+          id: goalId, name: nameRes.value, createdAt: state.today, archived: false, subgoals: [], linkedTracks: [],
+        });
+      }
+      if (creatingPlan) {
+        if (!state.data.schedules) state.data.schedules = [];
+        state.data.schedules.push(target);
+      }
+      if (editing) s0.windows = s0.windows.filter((w) => w.id !== w0.id);
+      target.windows.push(next);
+      commit();
+      toast(editing ? 'Saved' : `Added every ${WEEKDAYS_LONG[next.weekday]}`);
+      return true;
+    },
+  });
+
+  const nameField = form.querySelector('#f-ev-name-field');
+  function syncName() {
+    const creating = !form.elements.goal.value;
+    nameField.hidden = !creating;
+    if (!creating) setFieldError(form, 'name', '');
+  }
+  syncName();
+  form.elements.goal.addEventListener('change', () => {
+    syncName();
+    renderOptions();
+    if (!form.elements.goal.value) form.elements.name.focus();
+  });
+
+  // OR options: other goals you could do in this time instead. Edited locally,
+  // saved with the rest of the form.
+  let options = editing ? [...L.windowOptions(w0)] : [];
+  const optList = form.querySelector('[data-opt-list]');
+  const optAdd = form.querySelector('[data-opt-add]');
+  // Goals an option row can pick: not the main goal, not picked in another row.
+  function optionChoices(current) {
+    const main = form.elements.goal.value;
+    return state.data.goals.filter((g) => g.id !== main
+      && (g.id === current || (!g.archived && !options.includes(g.id))));
+  }
+  function renderOptions(focusIdx) {
+    const main = form.elements.goal.value;
+    options = options.filter((id) => id !== main && goalById(id));
+    optList.innerHTML = options.map((id, i) => `
+      <li class="opt-row">
+        <span class="opt-or">or</span>
+        <select data-opt-idx="${i}" aria-label="Or option ${i + 1}">
+          ${optionChoices(id).map((g) => `<option value="${g.id}"${g.id === id ? ' selected' : ''}>${esc(g.name)}</option>`).join('')}
+        </select>
+        <button type="button" class="icon-btn danger" data-opt-del="${i}" title="Remove option" aria-label="Remove ${esc(goalById(id).name)}">${icon('trash')}</button>
+      </li>`).join('');
+    const canAdd = optionChoices(null).length > 0;
+    optAdd.hidden = !canAdd;
+    const mainName = main ? goalById(main).name : 'the new goal';
+    form.querySelector('[data-opt-hint]').textContent = options.length
+      ? `Do one of these. The hours count towards ${mainName}.`
+      : (canAdd ? 'Add another goal you could do in this time instead' : '');
+    if (focusIdx != null) {
+      const s = optList.querySelector(`[data-opt-idx="${focusIdx}"]`);
+      if (s) s.focus();
+    }
+  }
+  renderOptions();
+  optAdd.addEventListener('click', () => {
+    const pick = optionChoices(null)[0];
+    if (!pick) return;
+    options.push(pick.id);
+    renderOptions(options.length - 1);
+  });
+  optList.addEventListener('change', (ev) => {
+    const i = ev.target.dataset.optIdx;
+    if (i === undefined) return;
+    options[Number(i)] = ev.target.value;
+    renderOptions(Number(i));
+  });
+  optList.addEventListener('click', (ev) => {
+    const del = ev.target.closest('[data-opt-del]');
+    if (!del) return;
+    options.splice(Number(del.dataset.optDel), 1);
+    renderOptions();
+    if (!optAdd.hidden) optAdd.focus();
+  });
+
+  // Breaks are edited locally and saved with the rest of the form.
+  let breaks = editing ? (w0.breaks || []).map((b) => ({ ...b })) : [];
+  const brList = form.querySelector('[data-br-list]');
+  const curWin = () => ({ start: form.elements.start.value, end: form.elements.end.value, breaks });
+  const shiftSel = form.querySelector('[data-ev-shift]');
+  function renderBreaks(focusIdx) {
+    const win = curWin();
+    shiftSel.innerHTML = shiftOptions(win);
+    brList.innerHTML = breaks.map((b, i) => breakRow(win, b, i, null)).join('');
+    const mins = L.breakMinutes(win);
+    form.querySelector('[data-br-summary]').textContent = mins
+      ? `${L.formatDuration(L.windowStudyHours(win))} of work, ${mins} min of breaks`
+      : 'Short breaks between work, e.g. 5 or 10 min';
+    setFieldError(form, 'breaks', '');
+    if (focusIdx != null) {
+      const s = brList.querySelector(`[data-br-field="start"][data-idx="${focusIdx}"]`);
+      if (s) s.focus();
+    }
+  }
+  renderBreaks();
+  form.querySelector('[data-br-add]').addEventListener('click', () => {
+    const win = curWin();
+    const br = L.suggestBreak(win, 10) || L.suggestBreak(win, 5);
+    if (!br) {
+      setFieldError(form, 'breaks', 'There\'s no room for another break in this time.');
+      return;
+    }
+    breaks = L.validateBreaks(win, [...breaks, br]).value;
+    renderBreaks(breaks.findIndex((b) => b.start === br.start));
+  });
+  brList.addEventListener('click', (ev) => {
+    const del = ev.target.closest('[data-br-del]');
+    if (!del) return;
+    breaks = breaks.filter((_, i) => i !== Number(del.dataset.idx));
+    renderBreaks();
+    form.querySelector('[data-br-add]').focus();
+  });
+
+  // Moving one end past the other drags the other end along (keeping the length).
+  let prev = { start, end };
+  form.addEventListener('change', (ev) => {
+    const t = ev.target;
+    if (t.dataset.evShift !== undefined) {
+      if (!t.value) return;
+      const moved = L.shiftWindow(curWin(), Number(t.value));
+      if (moved) {
+        form.elements.start.value = moved.start;
+        form.elements.end.value = moved.end;
+        breaks = moved.breaks;
+        prev = { start: moved.start, end: moved.end };
+        setFieldError(form, 'end', '');
+      }
+      renderBreaks();
+      shiftSel.focus();
+      return;
+    }
+    if (t.dataset.brField) {
+      const idx = Number(t.dataset.idx);
+      const field = t.dataset.brField;
+      const res = changeBreak(curWin(), breaks, idx, field, t.value);
+      if (res.ok) {
+        const changed = { ...breaks[idx], [field]: field === 'minutes' ? Number(t.value) : t.value };
+        breaks = res.value;
+        renderBreaks();
+        const at = breaks.findIndex((b) => b.start === changed.start);
+        const sel = brList.querySelector(`[data-br-field="${field}"][data-idx="${at}"]`);
+        if (sel) sel.focus();
+      } else {
+        renderBreaks();
+        setFieldError(form, 'breaks', res.error);
+      }
+      return;
+    }
+    const kind = t.name;
+    if (kind !== 'start' && kind !== 'end') return;
+    const adj = L.adjustWindow(prev, kind, t.value);
+    if (adj) {
+      form.elements.start.value = adj.start;
+      form.elements.end.value = adj.end;
+      const before = breaks.length;
+      breaks = L.moveBreaks(prev, adj, breaks);
+      prev = adj;
+      renderBreaks();
+      if (breaks.length < before) setFieldError(form, 'breaks', `Removed ${plural(before - breaks.length, 'break')} that no longer fit.`);
+    }
+    setFieldError(form, 'end', '');
+  });
+  form.addEventListener('input', (ev) => {
+    if (ev.target.name === 'name') setFieldError(form, 'name', '');
+  });
+  const del = form.querySelector('[data-ev-delete]');
+  if (del) {
+    del.addEventListener('click', () => {
+      s0.windows = s0.windows.filter((w) => w.id !== w0.id);
+      closeModal(true);
+      commit();
+      toast('Removed');
+    });
+  }
+}
+
+// What's planned on a weekday, as a short line for the swap dialog.
+function weekdaySummary(wd) {
+  const items = [];
+  for (const s of state.data.schedules || []) {
+    const g = goalById(s.goalId);
+    if (!g || g.archived) continue;
+    for (const w of s.windows) {
+      if (w.weekday === wd) items.push({ ...w, name: blockGoals(s.goalId, w.options).map((x) => x.name).join(' or ') });
+    }
+  }
+  items.sort((a, b) => (a.start < b.start ? -1 : 1));
+  return items.length
+    ? items.map((w) => `${esc(L.formatTimeRange(w.start, w.end))} ${esc(w.name)}`).join(', ')
+    : 'Nothing planned';
+}
+
+// Swap everything planned on two weekdays, across every goal.
+function openSwapDaysForm(firstDay = 0) {
+  const dayOptions = (sel) => WEEKDAYS_LONG
+    .map((d, i) => `<option value="${i}"${i === sel ? ' selected' : ''}>${d}</option>`).join('');
+  const form = openModal(`
+    <h2 id="modal-title">Swap two days</h2>
+    <p class="modal-sub">Everything planned on one day moves to the other, for every goal and every week.</p>
+    <div class="field-row">
+      <div class="field">
+        <label for="f-swap-a">Swap</label>
+        <select id="f-swap-a" name="a">${dayOptions(firstDay)}</select>
+        <p class="field-hint" data-swap-preview="a"></p>
+      </div>
+      <div class="field">
+        <label for="f-swap-b">With</label>
+        <select id="f-swap-b" name="b">${dayOptions((firstDay + 1) % 7)}</select>
+        <p class="field-hint" data-swap-preview="b"></p>
+      </div>
+    </div>
+    <p class="field-error" data-error-for="b"></p>
+    <div class="modal-actions">
+      <button type="button" class="btn" data-modal-cancel>Cancel</button>
+      <button type="submit" class="btn btn-primary">Swap days</button>
+    </div>`, {
+    initialFocus: '#f-swap-a',
+    onSubmit(f) {
+      const a = Number(f.elements.a.value);
+      const b = Number(f.elements.b.value);
+      if (a === b) {
+        setFieldError(f, 'b', 'Pick two different days.');
+        return false;
+      }
+      state.data.schedules = L.swapWeekdays(state.data.schedules, a, b);
+      commit();
+      toast(`Swapped ${WEEKDAYS_LONG[a]} and ${WEEKDAYS_LONG[b]}`);
+      return true;
+    },
+  });
+
+  function syncPreview() {
+    for (const k of ['a', 'b']) {
+      form.querySelector(`[data-swap-preview="${k}"]`).innerHTML = weekdaySummary(Number(form.elements[k].value));
+    }
+    setFieldError(form, 'b', '');
+  }
+  syncPreview();
+  form.addEventListener('change', syncPreview);
+}
+
+el.plannerRoot.addEventListener('change', (ev) => {
+  if (ev.target.id === 'pl-goal') {
+    state.planner.goal = ev.target.value;
+    render();
+  }
+});
+
+// Clicking the empty part of a day adds time on it.
+el.plannerRoot.addEventListener('click', (ev) => {
+  if (ev.target.closest('[data-action]')) return;
+  const day = ev.target.closest('.pl-day');
+  if (day) openEventForm({ date: day.dataset.date });
+});
 
 // ---------- Practice pages (LeetCode, USACO) ----------
 
@@ -1619,6 +2268,10 @@ async function deleteGoal(goal) {
   state.data.goals = state.data.goals.filter((g) => g.id !== goal.id);
   state.data.entries = state.data.entries.filter((e) => e.goalId !== goal.id);
   state.data.schedules = (state.data.schedules || []).filter((s) => s.goalId !== goal.id);
+  // It's no longer an OR option on other goals' windows either.
+  for (const s of state.data.schedules) {
+    for (const w of s.windows) w.options = L.windowOptions(w).filter((id) => id !== goal.id);
+  }
   state.expanded.delete(goal.id);
   commit();
   toast('Goal deleted');
@@ -1741,6 +2394,7 @@ function setView(view) {
   el.viewGoals.hidden = view !== 'goals';
   el.viewSchedule.hidden = view !== 'schedule';
   el.viewCalendar.hidden = view !== 'calendar';
+  el.viewPlanner.hidden = view !== 'planner';
   el.viewPractice.hidden = !TRACK_IDS.includes(view);
   if (!el.viewPractice.hidden) el.viewPractice.setAttribute('aria-labelledby', `tab-${view}`);
   render();
@@ -1762,6 +2416,13 @@ el.newGoalInput.addEventListener('input', () => {
 document.getElementById('export-btn').addEventListener('click', exportData);
 document.getElementById('import-btn').addEventListener('click', importData);
 el.dataPath.addEventListener('click', () => window.api.revealDataFile());
+document.getElementById('widget-btn').addEventListener('click', () => window.api.openWidget());
+
+// A window ticked off in the widget (or any save from it) shows up here at once.
+window.api.onDataChanged((data) => {
+  state.data = data;
+  render();
+});
 
 document.addEventListener('click', (ev) => {
   const btn = ev.target.closest('[data-action]');
@@ -1794,19 +2455,33 @@ document.addEventListener('click', (ev) => {
     case 'cal-today': selectDay(state.today); break;
     case 'cal-day': selectDay(btn.dataset.date); break;
     case 'cal-add': {
-      if (state.cal.mode === 'targeted') break;
       // With a sub-goal picked, the form starts on that sub-goal.
       const part = state.cal.part;
       const subgoalId = part.startsWith('sub:') ? part.slice(4) : null;
       openEntryForm({ goalId: state.cal.goal || null, date: state.cal.selected, subgoalId });
       break;
     }
-    case 'cal-mode':
-      state.cal.mode = btn.dataset.mode === 'targeted' ? 'targeted' : 'logged';
-      render();
-      break;
     case 'plan-new': openPlanForm(); break;
     case 'plan-open': setView('schedule'); break;
+    case 'swap-days': openSwapDaysForm(); break;
+    case 'win-add-break': addBreak(id, btn.dataset.win); break;
+    case 'win-del-opt': {
+      const w = windowFor(id, btn.dataset.win);
+      if (!w) break;
+      w.options = L.windowOptions(w).filter((g) => g !== btn.dataset.goal);
+      commit();
+      focusKey(`wor-${w.id}`);
+      break;
+    }
+    case 'win-del-break': {
+      const w = windowFor(id, btn.dataset.win);
+      if (!w) break;
+      w.breaks = (w.breaks || []).filter((_, i) => i !== Number(btn.dataset.idx));
+      commit();
+      break;
+    }
+    case 'pl-add': openEventForm({ date: btn.dataset.date }); break;
+    case 'pl-edit': openEventForm({ scheduleId: id, windowId: btn.dataset.win, date: btn.dataset.date }); break;
     case 'plan-day': {
       const sid = id;
       const day = Number(btn.dataset.day);
@@ -1880,6 +2555,20 @@ el.calendarRoot.addEventListener('keydown', (ev) => {
   if (!step) return;
   ev.preventDefault();
   selectDay(L.addDays(ev.target.dataset.date, step), { focus: true });
+});
+
+// Zoom (Ctrl +/-/0, handled in main.js). The window buttons are drawn at a fixed
+// screen height, so the top bar is sized to match at any zoom level.
+let lastZoom = null;
+let zoomToast = null;
+window.api.onZoomChanged((factor) => {
+  document.documentElement.style.setProperty('--titlebar-h', `${52 / factor}px`);
+  if (lastZoom !== null && factor !== lastZoom) {
+    if (zoomToast) zoomToast.remove();
+    toast(`Zoom ${Math.round(factor * 100)}%`);
+    zoomToast = el.toasts.lastElementChild;
+  }
+  lastZoom = factor;
 });
 
 // Keep "today" correct if the app stays open past midnight.

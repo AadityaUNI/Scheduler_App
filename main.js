@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Menu, shell, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Menu, shell, net, screen } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const Logic = require('./src/logic.js');
@@ -10,7 +10,8 @@ const THEME = {
 };
 const TITLEBAR_HEIGHT = 52;
 
-let win = null;
+let win = null;     // the full app
+let widget = null;  // the small "today" window that sits on the desktop
 
 // ---------- Storage ----------
 
@@ -63,19 +64,33 @@ function writeData(data) {
   fs.writeFileSync(tmpFile(), JSON.stringify(result.data, null, 2), 'utf8');
   if (fs.existsSync(dataFile())) fs.copyFileSync(dataFile(), backupFile());
   fs.renameSync(tmpFile(), dataFile());
+  return result.data;
 }
 
 // ---------- IPC ----------
 
+// The app window and the widget both edit the same data. The file is read
+// once; after that this copy is the source of truth, and every save is passed
+// on to the other window so neither overwrites the other with stale data.
+let current = null;
+let loadNotice = null; // kept so whichever window opens later still hears about it
+
 ipcMain.handle('data:load', () => {
-  const { data, notice } = loadData();
-  if (notice && notice.kind === 'unreadable') writesBlocked = true;
-  return { data, notice, path: dataFile() };
+  if (!current) {
+    const { data, notice } = loadData();
+    if (notice && notice.kind === 'unreadable') writesBlocked = true;
+    current = data;
+    loadNotice = notice;
+  }
+  return { data: current, notice: loadNotice, path: dataFile() };
 });
 
-ipcMain.handle('data:save', (_e, data) => {
+ipcMain.handle('data:save', (e, data) => {
   try {
-    writeData(data);
+    current = writeData(data);
+    for (const w of [win, widget]) {
+      if (w && !w.isDestroyed() && w.webContents !== e.sender) w.webContents.send('data:changed', current);
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -173,11 +188,75 @@ ipcMain.handle('link:open', (_e, url) => {
 
 // ---------- Window ----------
 
+// ---------- Zoom (Ctrl + / Ctrl - / Ctrl 0, Ctrl + mouse wheel) ----------
+// The app menu is turned off, which also removes Electron's built-in zoom
+// shortcuts, so they're handled here. The level is remembered between runs.
+
+const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+const settingsFile = () => path.join(dataDir(), 'settings.json');
+
+function readSettings() {
+  try {
+    const s = JSON.parse(fs.readFileSync(settingsFile(), 'utf8'));
+    return s && typeof s === 'object' ? s : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function writeSettings(patch) {
+  try {
+    fs.writeFileSync(settingsFile(), JSON.stringify({ ...readSettings(), ...patch }, null, 2));
+  } catch (e) {
+    // Not worth bothering the user about; zoom just won't be remembered.
+  }
+}
+
+function savedZoom() {
+  const z = Number(readSettings().zoom);
+  return ZOOM_STEPS.includes(z) ? z : 1;
+}
+
+function setZoom(factor, { save = true } = {}) {
+  if (!win) return;
+  win.webContents.setZoomFactor(factor);
+  win.webContents.send('zoom:changed', factor);
+  if (save) writeSettings({ zoom: factor });
+}
+
+// dir: 1 = in, -1 = out, 0 = reset to 100%.
+function stepZoom(dir) {
+  if (!win) return;
+  if (dir === 0) {
+    setZoom(1);
+    return;
+  }
+  const cur = win.webContents.getZoomFactor();
+  const next = dir > 0
+    ? ZOOM_STEPS.find((z) => z > cur + 0.001)
+    : [...ZOOM_STEPS].reverse().find((z) => z < cur - 0.001);
+  if (next) setZoom(next);
+}
+
+function zoomKey(input) {
+  if (input.type !== 'keyDown' || !(input.control || input.meta) || input.alt) return null;
+  if (input.key === '+' || input.key === '=' || input.code === 'NumpadAdd') return 1;
+  if (input.key === '-' || input.key === '_' || input.code === 'NumpadSubtract') return -1;
+  if (input.key === '0' || input.code === 'Numpad0') return 0;
+  return null;
+}
+
 function themeColors() {
   return nativeTheme.shouldUseDarkColors ? THEME.dark : THEME.light;
 }
 
 function createWindow() {
+  if (win) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    return;
+  }
   const colors = themeColors();
   win = new BrowserWindow({
     width: 1100,
@@ -200,14 +279,136 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'src', 'index.html'));
   win.once('ready-to-show', () => win.show());
 
+  win.webContents.on('before-input-event', (e, input) => {
+    const dir = zoomKey(input);
+    if (dir === null) return;
+    e.preventDefault();
+    stepZoom(dir);
+  });
+  win.webContents.on('zoom-changed', (_e, direction) => stepZoom(direction === 'in' ? 1 : -1));
+  win.webContents.on('did-finish-load', () => setZoom(savedZoom(), { save: false }));
+
   // Keep links out of the app window.
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
+  win.on('closed', () => { win = null; });
 }
 
+// ---------- Desktop widget ----------
+// A small window with today's planned time windows; ticking one logs it.
+// Closing the app window leaves the widget running on its own.
+
+const WIDGET_SIZE = { width: 300, height: 420 };
+
+// Saved bounds, if they still land on a connected screen.
+function widgetBounds() {
+  const b = readSettings().widgetBounds;
+  const valid = b && [b.x, b.y, b.width, b.height].every(Number.isFinite);
+  if (valid) {
+    const area = screen.getDisplayMatching(b).workArea;
+    const visible = b.x < area.x + area.width - 40 && b.x + b.width > area.x + 40
+      && b.y >= area.y - 10 && b.y < area.y + area.height - 40;
+    if (visible) return b;
+  }
+  // Default: bottom-right corner of the main screen.
+  const area = screen.getPrimaryDisplay().workArea;
+  return {
+    ...WIDGET_SIZE,
+    x: area.x + area.width - WIDGET_SIZE.width - 16,
+    y: area.y + area.height - WIDGET_SIZE.height - 16,
+  };
+}
+
+function widgetPinned() {
+  return readSettings().widgetPinned !== false;
+}
+
+function openWidget() {
+  if (widget) {
+    widget.show();
+    widget.focus();
+    return;
+  }
+  widget = new BrowserWindow({
+    ...widgetBounds(),
+    minWidth: 240,
+    minHeight: 160,
+    maxWidth: 520,
+    title: 'Study Tracker – Today',
+    frame: false,
+    show: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: widgetPinned(),
+    backgroundColor: themeColors().bg,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  widget.loadFile(path.join(__dirname, 'src', 'widget.html'));
+  widget.once('ready-to-show', () => widget.show());
+  widget.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  widget.webContents.on('will-navigate', (e) => e.preventDefault());
+
+  let saveTimer = null;
+  const saveBounds = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      if (widget && !widget.isDestroyed()) writeSettings({ widgetBounds: widget.getBounds() });
+    }, 400);
+  };
+  widget.on('move', saveBounds);
+  widget.on('resize', saveBounds);
+  widget.on('close', () => {
+    clearTimeout(saveTimer);
+    writeSettings({ widgetBounds: widget.getBounds() });
+  });
+  widget.on('closed', () => { widget = null; });
+  writeSettings({ widgetOpen: true });
+}
+
+// Login items only make sense for the built app. The portable .exe unpacks to
+// a temp folder each run, so register the real .exe the user launched.
+function loginExe() {
+  if (!app.isPackaged) return null;
+  return process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+}
+
+function widgetState() {
+  const exe = loginExe();
+  return {
+    pinned: widget ? widget.isAlwaysOnTop() : widgetPinned(),
+    loginAvailable: !!exe,
+    openAtLogin: exe ? app.getLoginItemSettings({ path: exe, args: ['--widget'] }).openAtLogin : false,
+  };
+}
+
+ipcMain.handle('widget:open', () => openWidget());
+ipcMain.handle('widget:close', () => {
+  // Closed on purpose: don't bring it back next time the app starts.
+  writeSettings({ widgetOpen: false });
+  if (widget) widget.close();
+});
+ipcMain.handle('widget:state', () => widgetState());
+ipcMain.handle('widget:pin', (_e, on) => {
+  writeSettings({ widgetPinned: !!on });
+  if (widget) widget.setAlwaysOnTop(!!on);
+  return widgetState();
+});
+ipcMain.handle('widget:login', (_e, on) => {
+  const exe = loginExe();
+  if (exe) app.setLoginItemSettings({ openAtLogin: !!on, path: exe, args: ['--widget'] });
+  return widgetState();
+});
+ipcMain.handle('app:open', () => createWindow());
+
 nativeTheme.on('updated', () => {
-  if (!win) return;
   const colors = themeColors();
+  if (widget) widget.setBackgroundColor(colors.bg);
+  if (!win) return;
   win.setBackgroundColor(colors.bg);
   win.setTitleBarOverlay({ color: colors.bg, symbolColor: colors.symbol, height: TITLEBAR_HEIGHT });
 });
@@ -215,13 +416,22 @@ nativeTheme.on('updated', () => {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (!win) return;
-    if (win.isMinimized()) win.restore();
-    win.focus();
+  // "StudyTracker.exe --widget" opens just the widget (used for start at login).
+  const wantsWidgetOnly = (argv) => argv.includes('--widget');
+
+  app.on('second-instance', (_e, argv) => {
+    if (wantsWidgetOnly(argv)) openWidget();
+    else createWindow();
   });
 
   Menu.setApplicationMenu(null);
-  app.whenReady().then(createWindow);
+  app.whenReady().then(() => {
+    if (wantsWidgetOnly(process.argv)) {
+      openWidget();
+      return;
+    }
+    createWindow();
+    if (readSettings().widgetOpen) openWidget();
+  });
   app.on('window-all-closed', () => app.quit());
 }

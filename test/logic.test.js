@@ -277,7 +277,7 @@ test('validateData accepts a good file and rejects bad shapes', () => {
   assert.deepEqual(r.data, {
     version: 5,
     goals: [{ ...good.goals[0], subgoals: [], linkedTracks: [] }],
-    entries: [{ ...good.entries[0], subgoalId: null }],
+    entries: [{ ...good.entries[0], subgoalId: null, windowId: null }],
     problems: [],
     limits: L.defaultLimits(),
     schedules: [],
@@ -517,7 +517,7 @@ test('validateData keeps sub-goals and links, drops unknown references', () => {
   assert.deepEqual(r.data.goals[0].linkedTracks, ['leetcode']);
   assert.equal(r.data.entries[0].subgoalId, 's1');
   assert.equal(r.data.entries[2].subgoalId, null);
-  assert.equal(r.data.version, 4);
+  assert.equal(r.data.version, 5);
 
   assert.ok(!L.validateData({ ...d, goals: [{ ...d.goals[0], subgoals: 'x' }, d.goals[1]] }).ok);
   assert.ok(!L.validateData({ ...d, goals: [{ ...d.goals[0], subgoals: [{ id: 'a', name: 'x' }, { id: 'a', name: 'y' }] }, d.goals[1]] }).ok);
@@ -644,6 +644,34 @@ test('validateWeeklyHours', () => {
   assert.ok(!L.validateWeeklyHours(0).ok);
   assert.ok(!L.validateWeeklyHours(169).ok);
   assert.ok(!L.validateWeeklyHours('').ok);
+  // Optional: blank means no target (hours follow the schedule).
+  assert.deepEqual(L.validateWeeklyHours('', { optional: true }), { ok: true, value: null });
+  assert.deepEqual(L.validateWeeklyHours(null, { optional: true }), { ok: true, value: null });
+  assert.ok(!L.validateWeeklyHours('0', { optional: true }).ok);
+});
+
+test('a plan with no target uses the hours it has scheduled', () => {
+  const auto = {
+    id: 's1', goalId: 'g1', weeklyHours: null,
+    windows: [
+      { id: 'w1', weekday: 0, start: '10:00', end: '13:00' },
+      { id: 'w2', weekday: 2, start: '10:00', end: '13:00' },
+    ],
+  };
+  assert.ok(L.isAutoTarget(auto));
+  assert.equal(L.effectiveWeeklyHours(auto), 6);
+  assert.equal(L.effectiveWeeklyHours({ ...auto, weeklyHours: 10 }), 10);
+
+  const data = { goals: [{ id: 'g1', name: 'A' }], entries: [], schedules: [auto] };
+  assert.equal(L.plannedMonthSummary(data, 2026, 9).weeklyHours, 6);
+
+  // Saved and loaded without a target.
+  const r = L.validateData(data);
+  assert.ok(r.ok);
+  assert.equal(r.data.schedules[0].weeklyHours, null);
+  const { weeklyHours, ...noField } = auto;
+  assert.equal(L.validateData({ ...data, schedules: [noField] }).data.schedules[0].weeklyHours, null);
+  assert.ok(!L.validateData({ ...data, schedules: [{ ...auto, weeklyHours: -1 }] }).ok);
 });
 
 test('plannedItems expands the weekly template onto a date', () => {
@@ -740,4 +768,242 @@ test('bundled catalog snapshot is complete and valid', () => {
   assert.equal(cat.usaco.find((p) => p.id === 1347).d, 'bronze');
   for (const p of cat.leetcode) assert.ok(L.getLevel('leetcode', p.d), `bad level ${p.id}`);
   for (const p of cat.usaco) assert.ok(L.getLevel('usaco', p.d), `bad level ${p.id}`);
+});
+
+test('formatClock12 and formatTimeRange', () => {
+  assert.equal(L.formatClock12('13:30'), '1:30pm');
+  assert.equal(L.formatClock12('16:00'), '4pm');
+  assert.equal(L.formatClock12('00:00'), '12am');
+  assert.equal(L.formatClock12('12:15'), '12:15pm');
+  assert.equal(L.formatClock12('24:00'), '12am');
+  assert.equal(L.formatTimeRange('13:00', '16:30'), '1–4:30pm');
+  assert.equal(L.formatTimeRange('11:00', '13:00'), '11am–1pm');
+  assert.equal(L.formatTimeRange('22:00', '24:00'), '10pm–12am');
+});
+
+test('adjustWindow keeps the window valid', () => {
+  const w = { start: '13:30', end: '16:00' };
+  assert.deepEqual(L.adjustWindow(w, 'start', '13:00'), { start: '13:00', end: '16:00' });
+  assert.deepEqual(L.adjustWindow(w, 'start', '14:00'), { start: '14:00', end: '16:00' });
+  // Start moved past the end: keeps the 2.5h length.
+  assert.deepEqual(L.adjustWindow(w, 'start', '17:00'), { start: '17:00', end: '19:30' });
+  assert.deepEqual(L.adjustWindow(w, 'start', '23:00'), { start: '23:00', end: '24:00' });
+  assert.deepEqual(L.adjustWindow(w, 'end', '17:00'), { start: '13:30', end: '17:00' });
+  // End moved before the start: start pulled back.
+  assert.deepEqual(L.adjustWindow(w, 'end', '12:00'), { start: '09:30', end: '12:00' });
+  assert.deepEqual(L.adjustWindow(w, 'end', '01:00'), { start: '00:00', end: '01:00' });
+  assert.equal(L.adjustWindow(w, 'start', '25:00'), null);
+  assert.equal(L.adjustWindow(w, 'end', '00:00'), null);
+});
+
+test('swapWeekdays swaps two days across every plan', () => {
+  const schedules = [
+    { id: 's1', goalId: 'g1', weeklyHours: null, windows: [
+      { id: 'w1', weekday: 0, start: '13:00', end: '16:00' },
+      { id: 'w2', weekday: 2, start: '09:00', end: '10:00' },
+      { id: 'w3', weekday: 4, start: '09:00', end: '10:00' },
+    ] },
+    { id: 's2', goalId: 'g2', weeklyHours: 5, windows: [{ id: 'w4', weekday: 2, start: '07:00', end: '08:00' }] },
+  ];
+  const out = L.swapWeekdays(schedules, 0, 2);
+  assert.deepEqual(out[0].windows.map((w) => w.weekday), [2, 0, 4]);
+  assert.deepEqual(out[1].windows.map((w) => w.weekday), [0]);
+  assert.equal(out[1].weeklyHours, 5);
+  // Original untouched; swapping back restores it.
+  assert.equal(schedules[0].windows[0].weekday, 0);
+  assert.deepEqual(L.swapWeekdays(out, 0, 2), schedules);
+});
+
+test('breaks inside a window', () => {
+  const win = { start: '13:00', end: '16:30', breaks: [] };
+  // Fit inside, sorted, no edges, no overlaps.
+  assert.deepEqual(
+    L.validateBreaks(win, [{ start: '15:00', minutes: 10 }, { start: '14:00', minutes: 5 }]).value,
+    [{ start: '14:00', minutes: 5 }, { start: '15:00', minutes: 10 }],
+  );
+  assert.ok(!L.validateBreaks(win, [{ start: '13:00', minutes: 10 }]).ok);
+  assert.ok(!L.validateBreaks(win, [{ start: '16:25', minutes: 5 }]).ok);
+  assert.ok(!L.validateBreaks(win, [{ start: '14:00', minutes: 10 }, { start: '14:05', minutes: 5 }]).ok);
+  assert.ok(!L.validateBreaks(win, [{ start: '14:02', minutes: 5 }]).ok);
+  assert.ok(!L.validateBreaks(win, [{ start: '14:00', minutes: 7 }]).ok);
+
+  // Study time drops by the break minutes.
+  const withBreaks = { ...win, breaks: [{ start: '14:00', minutes: 10 }, { start: '15:00', minutes: 10 }] };
+  assert.equal(L.breakMinutes(withBreaks), 20);
+  assert.equal(L.formatDuration(L.windowStudyHours(withBreaks)), '3h 10m');
+  assert.equal(L.formatDuration(2), '2h');
+  assert.equal(L.formatDuration(0.5), '30m');
+  assert.equal(L.placedHours({ windows: [withBreaks] }), L.windowStudyHours(withBreaks));
+
+  // Suggestions land on the hour marks, then anywhere free.
+  assert.deepEqual(L.suggestBreak(win), { start: '14:00', minutes: 10 });
+  assert.deepEqual(L.suggestBreak(withBreaks), { start: '16:00', minutes: 10 });
+  assert.equal(L.suggestBreak({ start: '13:00', end: '13:15', breaks: [{ start: '13:05', minutes: 5 }] }), null);
+
+  // Shrinking the window drops breaks that no longer fit.
+  assert.deepEqual(L.fitBreaks({ start: '13:00', end: '14:30' }, withBreaks.breaks), [{ start: '14:00', minutes: 10 }]);
+
+  assert.equal(L.breakStartChoices({ start: '13:00', end: '13:30' }).join(','), '13:05,13:10,13:15,13:20');
+
+  // A window that slides keeps its breaks in the same place within it.
+  assert.deepEqual(
+    L.moveBreaks({ start: '13:00', end: '16:30' }, { start: '17:00', end: '20:30' }, withBreaks.breaks),
+    [{ start: '18:00', minutes: 10 }, { start: '19:00', minutes: 10 }],
+  );
+  // Just extending the end leaves them alone.
+  assert.deepEqual(
+    L.moveBreaks({ start: '13:00', end: '16:30' }, { start: '13:00', end: '17:00' }, withBreaks.breaks),
+    withBreaks.breaks,
+  );
+});
+
+test('validateData keeps breaks and rejects bad ones', () => {
+  const data = {
+    goals: [{ id: 'g1', name: 'A' }], entries: [],
+    schedules: [{ id: 's1', goalId: 'g1', weeklyHours: null, windows: [
+      { id: 'w1', weekday: 0, start: '13:00', end: '15:00', breaks: [{ start: '14:00', minutes: 10 }] },
+      { id: 'w2', weekday: 1, start: '13:00', end: '15:00' },
+    ] }],
+  };
+  const r = L.validateData(data);
+  assert.ok(r.ok);
+  assert.deepEqual(r.data.schedules[0].windows[0].breaks, [{ start: '14:00', minutes: 10 }]);
+  assert.deepEqual(r.data.schedules[0].windows[1].breaks, []);
+  const bad = structuredClone(data);
+  bad.schedules[0].windows[0].breaks = [{ start: '16:00', minutes: 10 }];
+  assert.ok(!L.validateData(bad).ok);
+});
+
+test('shiftWindow moves start, end and breaks together', () => {
+  const win = { start: '13:00', end: '16:30', breaks: [{ start: '14:00', minutes: 10 }, { start: '15:05', minutes: 5 }] };
+  assert.deepEqual(L.shiftWindow(win, 90), {
+    start: '14:30', end: '18:00', breaks: [{ start: '15:30', minutes: 10 }, { start: '16:35', minutes: 5 }],
+  });
+  assert.deepEqual(L.shiftWindow(win, -60), {
+    start: '12:00', end: '15:30', breaks: [{ start: '13:00', minutes: 10 }, { start: '14:05', minutes: 5 }],
+  });
+  // Up to the edges of the day, not past them.
+  assert.equal(L.shiftWindow(win, 450).end, '24:00');
+  assert.equal(L.shiftWindow(win, 465), null);
+  assert.equal(L.shiftWindow(win, -780).start, '00:00');
+  assert.equal(L.shiftWindow(win, -795), null);
+  assert.equal(L.shiftWindow(win, 10), null);
+  assert.deepEqual(L.shiftWindow({ start: '09:00', end: '10:00' }, 15), { start: '09:15', end: '10:15', breaks: [] });
+  // Shifted breaks still validate against the shifted window.
+  const moved = L.shiftWindow(win, 90);
+  assert.ok(L.validateBreaks(moved, moved.breaks).ok);
+
+  assert.equal(L.formatOffset(-90), '-1h 30m');
+  assert.equal(L.formatOffset(45), '+45m');
+  assert.equal(L.formatOffset(120), '+2h');
+});
+
+test('OR options on a window', () => {
+  const data = {
+    goals: [{ id: 'g1', name: 'Maths' }, { id: 'g2', name: 'Gym' }, { id: 'g3', name: 'Cooking' }],
+    entries: [],
+    schedules: [{
+      id: 's1', goalId: 'g1', weeklyHours: null,
+      windows: [
+        { id: 'w1', weekday: 0, start: '14:00', end: '15:00', options: ['g2'] },
+        { id: 'w2', weekday: 0, start: '16:00', end: '17:00' },
+      ],
+    }],
+  };
+  const mon = '2026-10-12';
+  const all = L.plannedItems(data, mon);
+  assert.deepEqual(all.map((it) => [it.id, it.options, it.optional]), [['w1', ['g2'], false], ['w2', [], false]]);
+  // Hours count once, for the window's own goal.
+  assert.equal(L.plannedHoursOn(data, mon), 2);
+  assert.equal(L.plannedHoursOn(data, mon, 'g1'), 2);
+  // Filtering to an OR goal shows the block but doesn't count its hours.
+  const gym = L.plannedItems(data, mon, 'g2');
+  assert.deepEqual(gym.map((it) => [it.id, it.optional, it.hours]), [['w1', true, 0]]);
+  assert.equal(L.plannedHoursOn(data, mon, 'g2'), 0);
+  assert.deepEqual(L.plannedItems(data, mon, 'g3'), []);
+
+  // Saved: duplicates, the window's own goal and unknown goals are dropped.
+  const messy = structuredClone(data);
+  messy.schedules[0].windows[0].options = ['g2', 'g2', 'g1', 'gone', 'g3'];
+  const r = L.validateData(messy);
+  assert.ok(r.ok);
+  assert.deepEqual(r.data.schedules[0].windows[0].options, ['g2', 'g3']);
+  assert.deepEqual(r.data.schedules[0].windows[1].options, []);
+  messy.schedules[0].windows[0].options = 'g2';
+  assert.ok(!L.validateData(messy).ok);
+
+  // Shifting and swapping keep the options.
+  assert.deepEqual(L.swapWeekdays(data.schedules, 0, 1)[0].windows[0].options, ['g2']);
+  assert.deepEqual({ ...data.schedules[0].windows[0], ...L.shiftWindow(data.schedules[0].windows[0], 60) }.options, ['g2']);
+});
+
+// ---------- Desktop widget ----------
+
+function widgetData() {
+  // 2026-11-30 is a Monday (weekday 0).
+  return {
+    goals: [
+      { id: 'g1', name: 'DSA', archived: false },
+      { id: 'g2', name: 'Maths', archived: false },
+      { id: 'g3', name: 'Old', archived: true },
+    ],
+    entries: [
+      { id: 'e1', goalId: 'g1', date: '2026-11-30', hours: 1.75, description: 'x', windowId: 'w1' },
+      { id: 'e2', goalId: 'g1', date: '2026-11-23', hours: 2, description: 'x', windowId: 'w2' },
+    ],
+    problems: [],
+    schedules: [
+      { id: 's1', goalId: 'g1', weeklyHours: null, windows: [
+        { id: 'w1', weekday: 0, start: '09:00', end: '11:00', breaks: [{ start: '10:00', minutes: 15 }], options: [] },
+        { id: 'w2', weekday: 0, start: '14:00', end: '15:30', breaks: [], options: ['g2', 'g3'] },
+        { id: 'w3', weekday: 1, start: '09:00', end: '10:00', breaks: [], options: [] },
+      ] },
+      { id: 's2', goalId: 'g3', weeklyHours: null, windows: [
+        { id: 'w4', weekday: 0, start: '12:00', end: '13:00', breaks: [], options: [] },
+      ] },
+    ],
+  };
+}
+
+test('windowEntry matches on both window and date', () => {
+  const d = widgetData();
+  assert.equal(L.windowEntry(d.entries, 'w1', '2026-11-30').id, 'e1');
+  assert.equal(L.windowEntry(d.entries, 'w2', '2026-11-30'), null);
+  assert.equal(L.windowEntry(d.entries, 'w2', '2026-11-23').id, 'e2');
+});
+
+test('widgetDay: a day of windows with breaks taken off, archived goals hidden', () => {
+  const day = L.widgetDay(widgetData(), '2026-11-30');
+  assert.deepEqual(day.items.map((it) => it.id), ['w1', 'w2']);
+  assert.equal(day.items[0].hours, 1.75);           // 2h window minus a 15 min break
+  assert.equal(day.items[0].entry.id, 'e1');
+  assert.equal(day.items[1].entry, null);
+  assert.deepEqual(day.items[1].options, ['g2']);   // archived OR option dropped
+  assert.equal(day.planned, 3.25);
+  assert.equal(day.logged, 1.75);
+  assert.deepEqual(L.widgetDay(widgetData(), '2026-12-02').items, []);
+});
+
+test('windowLogEntry builds a valid entry for the window or an OR option', () => {
+  const d = widgetData();
+  const [w1, w2] = L.widgetDay(d, '2026-11-30').items;
+  const e = L.windowLogEntry(w1);
+  assert.deepEqual(e, {
+    goalId: 'g1', subgoalId: null, windowId: 'w1', date: '2026-11-30', hours: 1.75,
+    description: 'Planned session, 9–11am',
+  });
+  assert.equal(L.windowLogEntry(w2, 'g2').goalId, 'g2');
+  assert.ok(L.validateEntry(e).ok);
+
+  // windowId survives a save/load round trip.
+  const saved = L.validateData({ ...d, entries: [...d.entries, { id: 'e9', ...e }] });
+  assert.ok(saved.ok);
+  assert.equal(saved.data.entries.find((x) => x.id === 'e9').windowId, 'w1');
+});
+
+test('plannedWeekSummary sums one repeating week, breaks taken off', () => {
+  const d = widgetData();
+  // Monday: 1h 45m + 1h 30m (+ 1h for the archived goal), Tuesday: 1h.
+  assert.deepEqual(L.plannedWeekSummary(d), { hours: 5.25, daysPlanned: 2, weeklyHours: 5.25 });
+  assert.deepEqual(L.plannedWeekSummary(d, 'g1'), { hours: 4.25, daysPlanned: 2, weeklyHours: 4.25 });
 });

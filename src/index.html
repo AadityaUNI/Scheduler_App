@@ -17,11 +17,14 @@
     <nav class="seg" role="tablist" aria-label="View">
       <button type="button" role="tab" id="tab-goals" aria-controls="view-goals" aria-selected="true" data-view="goals">Goals</button>
       <button type="button" role="tab" id="tab-schedule" aria-controls="view-schedule" aria-selected="false" data-view="schedule">Schedule</button>
-      <button type="button" role="tab" id="tab-calendar" aria-controls="view-calendar" aria-selected="false" data-view="calendar">Calendar</button>
+      <button type="button" role="tab" id="tab-planner" aria-controls="view-planner" aria-selected="false" data-view="planner">Planner</button>
+      <button type="button" role="tab" id="tab-calendar" aria-controls="view-calendar" aria-selected="false" data-view="calendar">Logged</button>
       <button type="button" role="tab" id="tab-leetcode" aria-controls="view-practice" aria-selected="false" data-view="leetcode">LeetCode</button>
       <button type="button" role="tab" id="tab-usaco" aria-controls="view-practice" aria-selected="false" data-view="usaco">USACO</button>
     </nav>
-    <div class="topbar-spacer"></div>
+    <div class="topbar-spacer">
+      <button type="button" class="btn btn-ghost btn-sm widget-btn" id="widget-btn" title="Open a small window with today's plan that stays on your desktop">Today widget</button>
+    </div>
   </header>
 
   <main class="main">
@@ -41,6 +44,10 @@
 
     <section id="view-schedule" class="view" role="tabpanel" aria-labelledby="tab-schedule" hidden>
       <div class="container" id="schedule-root"></div>
+    </section>
+
+    <section id="view-planner" class="view" role="tabpanel" aria-labelledby="tab-planner" hidden>
+      <div class="container container-xwide" id="planner-root"></div>
     </section>
 
     <section id="view-calendar" class="view" role="tabpanel" aria-labelledby="tab-calendar" hidden>
