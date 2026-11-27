@@ -1,0 +1,47 @@
+{
+  "name": "study-tracker",
+  "version": "1.0.0",
+  "productName": "Study Tracker",
+  "description": "Track hours towards your goals",
+  "main": "main.js",
+  "author": "Aaditya Singh",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test \"test/*.test.js\"",
+    "dist": "electron-builder --win portable --x64",
+    "catalog": "node scripts/fetch-problems.js"
+  },
+  "build": {
+    "appId": "com.local.studytracker",
+    "productName": "Study Tracker",
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "portable": {
+      "artifactName": "StudyTracker.exe"
+    },
+    "directories": {
+      "output": "dist"
+    }
+  },
+  "devDependencies": {
+    "electron": "^44.7.2",
+    "electron-builder": "^26.15.3"
+  }
+}

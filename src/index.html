@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Study Tracker</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name">Study Tracker</span>
+    </div>
+    <nav class="seg" role="tablist" aria-label="View">
+      <button type="button" role="tab" id="tab-goals" aria-controls="view-goals" aria-selected="true" data-view="goals">Goals</button>
+      <button type="button" role="tab" id="tab-schedule" aria-controls="view-schedule" aria-selected="false" data-view="schedule">Schedule</button>
+      <button type="button" role="tab" id="tab-calendar" aria-controls="view-calendar" aria-selected="false" data-view="calendar">Calendar</button>
+      <button type="button" role="tab" id="tab-leetcode" aria-controls="view-practice" aria-selected="false" data-view="leetcode">LeetCode</button>
+      <button type="button" role="tab" id="tab-usaco" aria-controls="view-practice" aria-selected="false" data-view="usaco">USACO</button>
+    </nav>
+    <div class="topbar-spacer"></div>
+  </header>
+
+  <main class="main">
+    <section id="view-goals" class="view" role="tabpanel" aria-labelledby="tab-goals">
+      <div class="container">
+        <form id="new-goal-form" class="new-goal" autocomplete="off" novalidate>
+          <label for="new-goal-input" class="sr-only">New goal</label>
+          <input id="new-goal-input" type="text" maxlength="120" placeholder="New goal, e.g. Get an HFT internship">
+          <button type="submit" class="btn btn-primary">Add goal</button>
+        </form>
+        <p id="new-goal-error" class="field-error" role="alert"></p>
+
+        <div class="goals-toolbar" id="goals-toolbar"></div>
+        <div id="goal-list" class="goal-list"></div>
+      </div>
+    </section>
+
+    <section id="view-schedule" class="view" role="tabpanel" aria-labelledby="tab-schedule" hidden>
+      <div class="container" id="schedule-root"></div>
+    </section>
+
+    <section id="view-calendar" class="view" role="tabpanel" aria-labelledby="tab-calendar" hidden>
+      <div class="container container-wide" id="calendar-root"></div>
+    </section>
+
+    <section id="view-practice" class="view" role="tabpanel" hidden>
+      <div class="container container-wide" id="practice-root"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-actions">
+      <button type="button" class="btn btn-ghost btn-sm" id="export-btn">Export data</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="import-btn">Import data</button>
+    </div>
+    <button type="button" class="data-path" id="data-path" title="Show in folder"></button>
+  </footer>
+
+  <dialog id="modal" class="modal" aria-labelledby="modal-title"></dialog>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <div id="chart-tip" class="chart-tip" role="tooltip" hidden></div>
+
+  <script src="logic.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
