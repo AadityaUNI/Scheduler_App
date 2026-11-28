@@ -1,0 +1,47 @@
+/* Phone layout for the Today widget. Loaded after widget.css. Same look,
+   scaled up for touch and kept clear of the status bar and gesture bar. */
+
+:root {
+  --font: system-ui, "Roboto", sans-serif;
+  --font-num: system-ui, "Roboto", sans-serif;
+}
+
+body.phone {
+  font-size: 16px;
+  border: 0;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.phone svg { width: 22px; height: 22px; }
+
+.phone .bar { height: 56px; padding: 0 6px 0 8px; gap: 4px; }
+.phone .day { font-size: 17px; }
+.phone .ib { width: 44px; height: 44px; border-radius: 10px; }
+
+.phone .menu { top: calc(env(safe-area-inset-top) + 52px); min-width: 200px; }
+.phone .menu button { padding: 12px 10px; }
+
+.phone .list { padding: 4px 8px 8px; }
+.phone .row { gap: 14px; padding: 12px 10px; border-radius: 12px; min-height: 60px; }
+.phone .tick { width: 28px; height: 28px; border-width: 2px; }
+.phone .tick svg { width: 16px; height: 16px; }
+.phone .meta { font-size: 14px; gap: 5px; }
+.phone .meta svg { width: 14px; height: 14px; }
+.phone .hrs { font-size: 15px; }
+
+.phone .choose { gap: 8px; padding: 0 10px 12px 52px; }
+.phone .choose button { height: 38px; padding: 0 14px; border-radius: 19px; font-size: 15px; }
+
+.phone .foot { padding: 12px 16px 14px; }
+.phone .foot-line, .phone .foot-line b { font-size: 15px; }
+.phone .meter { height: 6px; margin-top: 8px; border-radius: 3px; }
+
+/* No hover on touch screens: a lingering hover colour looks like a stuck press. */
+@media (hover: none) {
+  .phone .row:hover:not(:disabled) { background: transparent; }
+  .phone .row:hover:not(:disabled):not(.done) .tick { color: transparent; }
+  .phone .row:active:not(:disabled) { background: var(--surface-2); }
+  .phone .ib:hover { background: transparent; color: var(--muted); }
+  .phone .ib:active { background: var(--surface-2); color: var(--text); }
+}

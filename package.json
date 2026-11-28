@@ -11,7 +11,9 @@
     "start": "electron .",
     "test": "node --test \"test/*.test.js\"",
     "dist": "electron-builder --win portable --x64",
-    "catalog": "node scripts/fetch-problems.js"
+    "catalog": "node scripts/fetch-problems.js",
+    "build:web": "node scripts/build-web.js",
+    "apk": "node scripts/build-apk.js"
   },
   "build": {
     "appId": "com.local.studytracker",
@@ -41,6 +43,9 @@
     }
   },
   "devDependencies": {
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/cli": "^8.6.3",
+    "@capacitor/core": "^8.6.3",
     "electron": "^44.7.2",
     "electron-builder": "^26.15.3"
   }

@@ -1,0 +1,5 @@
+/build/*
+!/build/.npmkeep
+
+# Built web files (includes your data as seed.json)
+src/main/assets/public

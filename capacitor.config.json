@@ -1,0 +1,8 @@
+{
+  "appId": "com.local.studytracker",
+  "appName": "Study Tracker",
+  "webDir": "dist-web",
+  "android": {
+    "backgroundColor": "#0a0a0a"
+  }
+}

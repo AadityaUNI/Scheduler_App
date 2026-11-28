@@ -4,6 +4,9 @@
 // its hours (breaks already taken off) as an entry; unticking removes it.
 
 const L = window.Logic;
+// On the phone (web/web-api.js) there is no app window to open, no window to
+// close or pin, and no sign-in item.
+const WEB = window.api.platform === 'web';
 
 const ICONS = {
   prev: '<path d="M15 18l-6-6 6-6"/>',
@@ -48,6 +51,7 @@ document.querySelectorAll('.bar [data-action]').forEach((b) => {
   const name = { prev: 'prev', next: 'next', menu: 'more', 'open-app': 'open', close: 'close' }[b.dataset.action];
   b.innerHTML = icon(name);
 });
+if (WEB) document.querySelectorAll('.bar [data-action="open-app"], .bar [data-action="close"]').forEach((b) => b.remove());
 
 const goalById = (id) => state.data.goals.find((g) => g.id === id);
 // Same colour per goal as the main app (its position in the goal list).
@@ -110,10 +114,10 @@ function render() {
 
   if (state.notice) {
     el.list.innerHTML = `<div class="empty"><p class="notice">${esc(state.notice)}</p>
-      <button type="button" class="link" data-action="open-app">Open Study Tracker</button></div>`;
+      ${WEB ? '' : '<button type="button" class="link" data-action="open-app">Open Study Tracker</button>'}</div>`;
   } else if (!day.items.length) {
     el.list.innerHTML = `<div class="empty"><p>Nothing planned ${state.date === state.today ? 'today' : 'this day'}.</p>
-      <button type="button" class="link" data-action="open-app">Plan your week</button></div>`;
+      ${WEB ? '<p>Plan it in the PC app, then rebuild the phone app.</p>' : '<button type="button" class="link" data-action="open-app">Plan your week</button>'}</div>`;
   } else {
     el.list.innerHTML = day.items.map(rowHtml).join('');
   }
@@ -209,6 +213,10 @@ function shiftDay(n) {
 function renderMenu() {
   const m = state.menu;
   const chk = (on) => `<span class="chk">${on ? icon('check', 2.4) : ''}</span>`;
+  if (WEB) {
+    el.menu.innerHTML = `<button type="button" role="menuitem" data-action="today">${chk(false)}Back to today</button>`;
+    return;
+  }
   el.menu.innerHTML = `
     <button type="button" role="menuitemcheckbox" aria-checked="${m.pinned}" data-action="pin">${chk(m.pinned)}Keep on top</button>
     <button type="button" role="menuitemcheckbox" aria-checked="${m.openAtLogin}" data-action="login" ${m.loginAvailable ? '' : 'disabled'}>
@@ -218,7 +226,7 @@ function renderMenu() {
 }
 
 async function openMenu() {
-  state.menu = await window.api.widgetState();
+  state.menu = WEB ? {} : await window.api.widgetState();
   renderMenu();
   el.menu.hidden = false;
   el.menuBtn.setAttribute('aria-expanded', 'true');
@@ -281,14 +289,17 @@ window.api.onDataChanged((data) => {
 });
 
 // Keep "today" and the "Now" marker current.
-setInterval(() => {
+function tick() {
   const now = L.todayLocal();
   if (now !== state.today) {
     if (state.date === state.today) state.date = now;
     state.today = now;
   }
   renderKeepingFocus();
-}, 60 * 1000);
+}
+setInterval(tick, 60 * 1000);
+// Phones pause timers while the app is in the background.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 
 (async function init() {
   const res = await window.api.loadData();
