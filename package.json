@@ -14,9 +14,9 @@
     "build": "npm run build:electron && npm run build:renderer",
     "start": "npm run build && electron .",
     "test": "vitest run",
-    "dist": "npm run build && electron-builder --win portable --x64",
-    "dist:mac": "npm run build && electron-builder --mac --arm64 --x64",
-    "dist:all": "npm run build && electron-builder --win portable --mac --x64 --arm64",
+    "dist": "npm run build && electron-builder --win portable --x64 --publish never",
+"dist:mac": "npm run build && electron-builder --mac --arm64 --x64 --publish never",
+"dist:all": "npm run build && electron-builder --win portable --mac --x64 --arm64 --publish never",
     "catalog": "npm run build:electron && node scripts/fetch-problems.js",
     "build:web": "npm run build && node scripts/build-web.js",
     "apk": "node scripts/build-apk.js"
