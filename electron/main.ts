@@ -258,6 +258,7 @@ const studyBackupFile = () => path.join(dataDir(), 'study-groups.backup.json');
 let studyStore: StudyStore | null = null;
 let studyWritesBlocked = false;
 let studyVersion = 0;
+let historySyncNeeded = false;
 let syncStatus: SyncStatus = 'idle';
 let syncError: string | null = null;
 let syncInFlight = false;
@@ -307,8 +308,17 @@ function loadStudyStore(): StudyStore {
 
   try {
     const parsed = JSON.parse(raw);
-    const { store, needsSave } = StudyTimer.normalizeStudyStore(parsed);
-    if (needsSave) {
+    const { store, needsSave, rolledOver } = StudyTimer.normalizeStudyStore(parsed);
+    const hasPastHistory = Object.keys(store.dailyHistory || {}).some(
+      (d) => d !== store.timer.day && (store.dailyHistory![d] || 0) > 0
+    );
+    if (rolledOver) {
+      historySyncNeeded = true;
+      if (store.groups.length > 0) store.pendingSync = true;
+    } else if (hasPastHistory) {
+      historySyncNeeded = true;
+    }
+    if (needsSave || rolledOver) {
       try {
         writeStudyStore(store);
       } catch {
@@ -353,6 +363,7 @@ function publicStudyState(): PublicStudyState {
     timer: s.timer,
     activeGroupId: s.activeGroupId,
     groups: s.groups,
+    dailyHistory: s.dailyHistory || {},
     supabaseConfigured: true,
     lastSyncedAt: s.lastSyncedAt,
     pendingSync: s.pendingSync,
@@ -372,15 +383,26 @@ function broadcastStudy(excludeSender: WebContents | null = null): void {
 
 async function flushPendingSyncIfNeeded(client: GroupSyncClient): Promise<void> {
   const s = ensureStudyStore();
-  if (!s.pendingSync || s.groups.length === 0) return;
+  if ((!s.pendingSync && !historySyncNeeded) || s.groups.length === 0) return;
   const targetVersion = studyVersion;
-  await client.syncStudyStatus({
-    profile: s.profile,
-    timer: s.timer,
-    nowMs: Date.now(),
-  });
-  if (studyVersion === targetVersion) {
-    s.pendingSync = false;
+  if (s.pendingSync) {
+    await client.syncStudyStatus({
+      profile: s.profile,
+      timer: s.timer,
+      nowMs: Date.now(),
+    });
+    if (studyVersion === targetVersion) {
+      s.pendingSync = false;
+    }
+  }
+  if (historySyncNeeded) {
+    await client.syncStudyHistory({
+      profile: s.profile,
+      logs: StudyTimer.historyLogEntries(s.dailyHistory, s.timer, Date.now()),
+    });
+    if (studyVersion === targetVersion) {
+      historySyncNeeded = false;
+    }
   }
   s.lastSyncedAt = new Date().toISOString();
   syncStatus = 'synced';
@@ -393,6 +415,7 @@ async function triggerBackgroundSync(): Promise<void> {
   if (s.groups.length === 0) {
     const changed = s.pendingSync || syncStatus !== 'idle' || syncError !== null;
     s.pendingSync = false;
+    historySyncNeeded = false;
     syncStatus = 'idle';
     syncError = null;
     if (changed) {
@@ -414,6 +437,7 @@ async function triggerBackgroundSync(): Promise<void> {
       const store = ensureStudyStore();
       if (store.groups.length === 0) {
         store.pendingSync = false;
+        historySyncNeeded = false;
         syncStatus = 'idle';
         syncError = null;
         writeStudyStore(store);
@@ -436,6 +460,15 @@ async function triggerBackgroundSync(): Promise<void> {
         if (studyVersion === targetVersion) {
           store.pendingSync = false;
         }
+        if (historySyncNeeded) {
+          await client.syncStudyHistory({
+            profile: store.profile,
+            logs: StudyTimer.historyLogEntries(store.dailyHistory, store.timer, Date.now()),
+          });
+          if (studyVersion === targetVersion) {
+            historySyncNeeded = false;
+          }
+        }
         store.lastSyncedAt = new Date().toISOString();
         syncStatus = 'synced';
         syncError = null;
@@ -450,7 +483,7 @@ async function triggerBackgroundSync(): Promise<void> {
         broadcastStudy();
         if (!syncQueued) break;
       }
-    } while (syncQueued || ensureStudyStore().pendingSync);
+    } while (syncQueued || ensureStudyStore().pendingSync || historySyncNeeded);
   } finally {
     syncInFlight = false;
   }
@@ -458,14 +491,18 @@ async function triggerBackgroundSync(): Promise<void> {
 
 ipcMain.handle('study:load', () => {
   const s = ensureStudyStore();
-  const rolled = StudyTimer.normalizeTimer(s.timer, Date.now());
+  const nowMs = Date.now();
+  const rolled = StudyTimer.normalizeTimer(s.timer, nowMs);
   if (rolled.day !== s.timer.day) {
+    s.dailyHistory = StudyTimer.recordTimerInHistory(s.dailyHistory, s.timer, nowMs);
+    s.dailyHistory = StudyTimer.recordTimerInHistory(s.dailyHistory, rolled, nowMs);
     studyVersion++;
     s.timer = rolled;
+    historySyncNeeded = true;
     if (s.groups.length > 0) s.pendingSync = true;
     writeStudyStore(s);
   }
-  if (s.groups.length > 0 && s.pendingSync) {
+  if (s.groups.length > 0 && (s.pendingSync || historySyncNeeded)) {
     void triggerBackgroundSync();
   }
   return publicStudyState();
@@ -473,7 +510,14 @@ ipcMain.handle('study:load', () => {
 
 ipcMain.handle('study:saveTimer', (e, timer: unknown) => {
   const s = ensureStudyStore();
-  s.timer = StudyTimer.normalizeTimer(timer, Date.now());
+  const nowMs = Date.now();
+  const normalized = StudyTimer.normalizeTimer(timer, nowMs);
+  if (s.timer.day !== normalized.day) {
+    s.dailyHistory = StudyTimer.recordTimerInHistory(s.dailyHistory, s.timer, nowMs);
+    historySyncNeeded = true;
+  }
+  s.dailyHistory = StudyTimer.recordTimerInHistory(s.dailyHistory, normalized, nowMs);
+  s.timer = normalized;
   studyVersion++;
   s.pendingSync = s.groups.length > 0;
   writeStudyStore(s);
@@ -507,12 +551,13 @@ ipcMain.handle('study:createGroup', async (_e, payload: { name?: unknown; displa
   if (!vg.ok) return { ok: false, error: vg.error, state: publicStudyState() };
 
   try {
+    const nowMs = Date.now();
     const client = createSyncClient();
     const group = await client.createStudyGroup({
       name: vg.value,
       profile: s.profile,
       timer: s.timer,
-      nowMs: Date.now(),
+      nowMs,
     });
     const meta = normalizeGroupMeta({
       ...group,
@@ -522,6 +567,15 @@ ipcMain.handle('study:createGroup', async (_e, payload: { name?: unknown; displa
     if (meta) {
       s.groups = [...s.groups.filter((g) => g.id !== meta.id), meta];
       s.activeGroupId = meta.id;
+    }
+    const logs = StudyTimer.historyLogEntries(s.dailyHistory, s.timer, nowMs);
+    if (logs.some((entry) => entry.study_day !== s.timer.day && entry.accumulated_seconds > 0)) {
+      try {
+        await client.syncStudyHistory({ profile: s.profile, logs });
+        historySyncNeeded = false;
+      } catch {
+        historySyncNeeded = true;
+      }
     }
     s.pendingSync = false;
     s.lastSyncedAt = new Date().toISOString();
@@ -553,12 +607,13 @@ ipcMain.handle('study:joinGroup', async (_e, payload: { inviteCode?: unknown; di
   if (!vc.ok) return { ok: false, error: vc.error, state: publicStudyState() };
 
   try {
+    const nowMs = Date.now();
     const client = createSyncClient();
     const group = await client.joinStudyGroup({
       inviteCode: vc.value,
       profile: s.profile,
       timer: s.timer,
-      nowMs: Date.now(),
+      nowMs,
     });
     const meta = normalizeGroupMeta(group);
     if (meta) {
@@ -567,6 +622,15 @@ ipcMain.handle('study:joinGroup', async (_e, payload: { inviteCode?: unknown; di
         ? s.groups.map((g) => (g.id === meta.id ? { ...g, ...meta } : g))
         : [...s.groups, meta];
       s.activeGroupId = meta.id;
+    }
+    const logs = StudyTimer.historyLogEntries(s.dailyHistory, s.timer, nowMs);
+    if (logs.some((entry) => entry.study_day !== s.timer.day && entry.accumulated_seconds > 0)) {
+      try {
+        await client.syncStudyHistory({ profile: s.profile, logs });
+        historySyncNeeded = false;
+      } catch {
+        historySyncNeeded = true;
+      }
     }
     s.pendingSync = false;
     s.lastSyncedAt = new Date().toISOString();
@@ -601,7 +665,10 @@ ipcMain.handle('study:leaveGroup', async (_e, groupId?: string | null) => {
     if (s.activeGroupId === targetId) {
       s.activeGroupId = s.groups[0]?.id || null;
     }
-    if (s.groups.length === 0) s.pendingSync = false;
+    if (s.groups.length === 0) {
+      s.pendingSync = false;
+      historySyncNeeded = false;
+    }
     studyVersion++;
     writeStudyStore(s);
     broadcastStudy();
@@ -630,7 +697,10 @@ ipcMain.handle('study:refreshGroups', async () => {
     if (!s.groups.some((g) => g.id === s.activeGroupId)) {
       s.activeGroupId = s.groups[0]?.id || null;
     }
-    if (s.groups.length === 0) s.pendingSync = false;
+    if (s.groups.length === 0) {
+      s.pendingSync = false;
+      historySyncNeeded = false;
+    }
     s.lastSyncedAt = new Date().toISOString();
     syncStatus = 'synced';
     syncError = null;
@@ -690,7 +760,10 @@ ipcMain.handle('study:getBoard', async (_e, groupId?: string | null) => {
       if (s.activeGroupId === targetId) {
         s.activeGroupId = s.groups[0]?.id || null;
       }
-      if (s.groups.length === 0) s.pendingSync = false;
+      if (s.groups.length === 0) {
+        s.pendingSync = false;
+        historySyncNeeded = false;
+      }
       studyVersion++;
       writeStudyStore(s);
       broadcastStudy();
@@ -707,6 +780,78 @@ ipcMain.handle('study:getBoard', async (_e, groupId?: string | null) => {
     };
   }
 });
+
+ipcMain.handle(
+  'study:getWeeklyBoard',
+  async (_e, payload: { groupId?: string | null; weekStart?: unknown } = {}) => {
+    if (!Logic.isValidISODate(payload?.weekStart)) {
+      return { ok: false, error: 'Invalid week start date.', state: publicStudyState() };
+    }
+    const weekStart = Logic.weekStart(payload.weekStart);
+    const weekEnd = Logic.addDays(weekStart, 6);
+    const s = ensureStudyStore();
+    const targetId = payload?.groupId || s.activeGroupId;
+    if (!targetId) {
+      return { ok: false, error: 'No study group selected.', state: publicStudyState() };
+    }
+
+    if (s.groups.some((g) => g.id === targetId) && s.activeGroupId !== targetId) {
+      s.activeGroupId = targetId;
+      studyVersion++;
+      writeStudyStore(s);
+      broadcastStudy();
+    }
+
+    try {
+      const client = createSyncClient();
+      await flushPendingSyncIfNeeded(client);
+      const board = await client.getGroupWeeklyBoard({
+        groupId: targetId,
+        profile: s.profile,
+        weekStart,
+        weekEnd,
+      });
+      if (board && board.group) {
+        const idx = s.groups.findIndex((g) => g.id === board.group.id);
+        if (idx >= 0) {
+          s.groups[idx] = { ...s.groups[idx], ...board.group };
+        }
+      }
+      s.lastSyncedAt = new Date().toISOString();
+      syncStatus = 'synced';
+      syncError = null;
+      writeStudyStore(s);
+      broadcastStudy();
+      return { ok: true, board, state: publicStudyState() };
+    } catch (err) {
+      const syncErr = err as GroupSyncError | undefined;
+      const msg = syncErr ? syncErr.message : 'Could not load weekly group board.';
+      if (msg.includes('You are not a member of this group')) {
+        s.groups = s.groups.filter((g) => g.id !== targetId);
+        if (s.activeGroupId === targetId) {
+          s.activeGroupId = s.groups[0]?.id || null;
+        }
+        if (s.groups.length === 0) {
+          s.pendingSync = false;
+          historySyncNeeded = false;
+        }
+        studyVersion++;
+        writeStudyStore(s);
+        broadcastStudy();
+        return { ok: false, error: msg, removed: true, state: publicStudyState() };
+      }
+      syncStatus = syncErr?.offline ? 'offline' : 'error';
+      syncError = msg;
+      broadcastStudy();
+      return {
+        ok: false,
+        error: msg,
+        offline: Boolean(syncErr?.offline),
+        state: publicStudyState(),
+      };
+    }
+  }
+);
 
 // ---------- Window & Zoom ----------
 // The app menu is turned off, which also removes Electron's built-in zoom

@@ -43,6 +43,7 @@ const api = {
     studyLeaveGroup: (groupId) => electron_1.ipcRenderer.invoke('study:leaveGroup', groupId),
     studyRefreshGroups: () => electron_1.ipcRenderer.invoke('study:refreshGroups'),
     studyGetBoard: (groupId) => electron_1.ipcRenderer.invoke('study:getBoard', groupId),
+    studyGetWeeklyBoard: (payload) => electron_1.ipcRenderer.invoke('study:getWeeklyBoard', payload),
     onStudyChanged: (cb) => subscribe('study:changed', cb),
 };
 electron_1.contextBridge.exposeInMainWorld('api', api);

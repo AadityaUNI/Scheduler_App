@@ -1,8 +1,10 @@
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { studyDayKey, syncPayload, validateSupabaseConfig } from '../src/shared/study-timer';
 import type {
+  DailyStudyLogInput,
   GroupBoard,
   GroupBoardGroup,
+  GroupWeeklyBoard,
   StudyGroup,
   StudyProfile,
   SupabaseConfig,
@@ -42,6 +44,10 @@ export interface GroupSyncClient {
     timer: TimerState;
     nowMs?: number;
   }): Promise<{ updated: number }>;
+  syncStudyHistory(opts: {
+    profile: StudyProfile;
+    logs: DailyStudyLogInput[];
+  }): Promise<{ synced: number }>;
   getMyGroups(opts: {
     profile: StudyProfile;
     studyDay?: string;
@@ -50,6 +56,12 @@ export interface GroupSyncClient {
     groupId: string;
     profile: StudyProfile;
   }): Promise<GroupBoard>;
+  getGroupWeeklyBoard(opts: {
+    groupId: string;
+    profile: StudyProfile;
+    weekStart: string;
+    weekEnd: string;
+  }): Promise<GroupWeeklyBoard>;
   leaveStudyGroup(opts: {
     groupId: string;
     profile: StudyProfile;
@@ -59,17 +71,30 @@ export interface GroupSyncClient {
 const NETWORK_ERR_RE =
   /ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_CONNECTION_TIMED_OUT|fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|ECONNRESET/i;
 
-// Dynamically resolve Electron's net.fetch when inside Electron, falling back to global fetch for tests.
-function resolveFetch(fetchFn?: typeof globalThis.fetch): typeof globalThis.fetch {
-  if (typeof fetchFn === 'function') return fetchFn;
+type ElectronSession = { fetch: typeof globalThis.fetch; setProxy(config: { mode: 'direct' }): Promise<void> };
+let syncSessionPromise: Promise<ElectronSession> | null = null;
+
+// Chromium's proxy auto-detect (WPAD) can stall the first request ~20s on Windows, so sync uses a direct-connection session.
+function directSyncSession(): Promise<ElectronSession> | null {
+  if (syncSessionPromise) return syncSessionPromise;
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { net } = require('electron') as { net?: { fetch?: typeof globalThis.fetch } };
-    if (net && typeof net.fetch === 'function') {
-      return net.fetch.bind(net);
-    }
+    const { session } = require('electron') as { session?: { fromPartition(name: string): ElectronSession } };
+    const ses = session?.fromPartition('study-sync');
+    if (!ses || typeof ses.fetch !== 'function') return null;
+    syncSessionPromise = ses.setProxy({ mode: 'direct' }).then(() => ses);
+    return syncSessionPromise;
   } catch {
-    // Outside Electron (e.g. Vitest / Node).
+    return null; // Outside Electron (e.g. Vitest / Node).
+  }
+}
+
+// Uses the direct Electron session inside Electron, falling back to global fetch for tests.
+function resolveFetch(fetchFn?: typeof globalThis.fetch): typeof globalThis.fetch {
+  if (typeof fetchFn === 'function') return fetchFn;
+  const sessionReady = directSyncSession();
+  if (sessionReady) {
+    return async (input, init) => (await sessionReady).fetch(input, init);
   }
   if (typeof globalThis.fetch === 'function') {
     return globalThis.fetch.bind(globalThis);
@@ -228,6 +253,14 @@ export function createClient(
       return callRpc<{ updated: number }>('sync_study_status', timerRpcFields(profile, timer, nowMs));
     },
 
+    syncStudyHistory({ profile, logs }) {
+      return callRpc<{ synced: number }>('sync_study_history', {
+        p_user_id: profile.userId,
+        p_secret: profile.secret,
+        p_logs: logs,
+      });
+    },
+
     async getMyGroups({ profile, studyDay = studyDayKey() }) {
       const rows = await callRpc<StudyGroup[]>('get_my_groups', {
         p_user_id: profile.userId,
@@ -242,6 +275,16 @@ export function createClient(
         p_group_id: groupId,
         p_user_id: profile.userId,
         p_secret: profile.secret,
+      });
+    },
+
+    getGroupWeeklyBoard({ groupId, profile, weekStart, weekEnd }) {
+      return callRpc<GroupWeeklyBoard>('get_group_weekly_board', {
+        p_group_id: groupId,
+        p_user_id: profile.userId,
+        p_secret: profile.secret,
+        p_week_start: weekStart,
+        p_week_end: weekEnd,
       });
     },
 

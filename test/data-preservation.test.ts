@@ -446,6 +446,94 @@ describe('data-preservation: normalizeStudyStore, emptyStudyStore & corrupt reco
     expect(store.timer.status).toBe('break');
     expect(store.timer.sessionSeconds).toBe(900);
     expect(store.timer.sessions[0].loggedEntryId).toBe('e1');
+    expect(store.dailyHistory).toEqual({ '2027-01-01': 4500 });
+  });
+
+  it('normalizeStudyStore preserves needsSave === false for legacy stores without dailyHistory and records offline multi-day rollover', () => {
+    const day1 = new Date(2027, 0, 1, 20, 0, 0).getTime();
+    const day3 = new Date(2027, 0, 3, 11, 0, 0).getTime();
+
+    // 1. Legacy study-groups.json with no dailyHistory on same study day: needsSave === false, rolledOver === false
+    const legacySameDay = {
+      profile: {
+        userId: '11111111-1111-4111-8111-111111111111',
+        secret: '22222222-2222-4222-8222-222222222222',
+        displayName: 'Aaditya',
+      },
+      timer: {
+        day: '2027-01-01',
+        dailySeconds: 2400,
+        status: 'idle',
+        sessionSeconds: 0,
+        startedAt: null,
+        sessionStartedAt: null,
+        subject: '',
+        sessions: [],
+      },
+      activeGroupId: null,
+      groups: [],
+      pendingSync: false,
+      lastSyncedAt: null,
+    };
+
+    const sameDayRes = T.normalizeStudyStore(legacySameDay, day1);
+    expect(sameDayRes.needsSave).toBe(false);
+    expect(sameDayRes.rolledOver).toBe(false);
+    expect(sameDayRes.store.dailyHistory).toEqual({ '2027-01-01': 2400 });
+
+    // 2. Offline multi-day rollover: app closed on 2027-01-01 (idle with 5400s), reopened on 2027-01-03
+    const legacyOldDay = {
+      ...legacySameDay,
+      timer: {
+        day: '2027-01-01',
+        dailySeconds: 5400,
+        status: 'break',
+        sessionSeconds: 600,
+        startedAt: null,
+        sessionStartedAt: day1 - 600_000,
+        subject: 'Algorithms',
+        sessions: [],
+      },
+    };
+
+    const rolledRes = T.normalizeStudyStore(legacyOldDay, day3);
+    expect(rolledRes.needsSave).toBe(false);
+    expect(rolledRes.rolledOver).toBe(true);
+    expect(rolledRes.store.dailyHistory).toEqual({ '2027-01-01': 6000 });
+    expect(rolledRes.store.timer.day).toBe('2027-01-03');
+    expect(rolledRes.store.timer.dailySeconds).toBe(0);
+    expect(rolledRes.store.timer.status).toBe('idle');
+
+    // 3. Offline overnight rollover with active timer started at 05:30 AM on 2027-01-02 (study_day 2027-01-01)
+    // and reopened at 06:15 AM on 2027-01-02 (study_day 2027-01-02)
+    const start0530 = new Date(2027, 0, 2, 5, 30, 0).getTime();
+    const open0615 = new Date(2027, 0, 2, 6, 15, 0).getTime();
+    const overnightActive = {
+      ...legacySameDay,
+      dailyHistory: { '2026-12-31': 3600 },
+      timer: {
+        day: '2027-01-01',
+        dailySeconds: 1800,
+        status: 'studying',
+        sessionSeconds: 0,
+        startedAt: start0530,
+        sessionStartedAt: start0530,
+        subject: 'USACO',
+        sessions: [],
+      },
+    };
+
+    const overnightRes = T.normalizeStudyStore(overnightActive, open0615);
+    expect(overnightRes.needsSave).toBe(false);
+    expect(overnightRes.rolledOver).toBe(true);
+    // 1800 + 1800s (05:30->06:00) = 3600s for 2027-01-01, while 2026-12-31 is preserved
+    expect(overnightRes.store.dailyHistory).toEqual({
+      '2026-12-31': 3600,
+      '2027-01-01': 3600,
+    });
+    expect(overnightRes.store.timer.day).toBe('2027-01-02');
+    expect(overnightRes.store.timer.status).toBe('studying');
+    expect(T.todayTotalSeconds(overnightRes.store.timer, open0615)).toBe(900);
   });
 
   it('normalizeStudyStore recovers safely from corrupt/partial study-groups.json payloads', () => {

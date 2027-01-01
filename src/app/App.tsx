@@ -212,6 +212,10 @@ export function App() {
             study={study}
             goals={data.goals}
             hasInFlightSaves={inFlightTimerSavesRef.current > 0}
+            boardMode={tracker.groupsBoardMode}
+            onBoardModeChange={tracker.changeGroupsBoardMode}
+            weekStart={tracker.weeklyWeekStart}
+            onWeekChange={tracker.changeWeeklyWeekStart}
             onStart={tracker.startStudy}
             onPause={tracker.pauseStudy}
             onResume={tracker.resumeStudy}
@@ -223,6 +227,7 @@ export function App() {
             onDeleteSession={tracker.deleteStudySession}
             onSelectGroup={tracker.selectStudyGroup}
             onRefreshBoard={() => void tracker.refreshActiveBoard()}
+            onRefreshWeeklyBoard={() => void tracker.refreshWeeklyBoard()}
             onCreateGroup={tracker.createGroup}
             onJoinGroup={tracker.joinGroup}
             onLeaveGroup={tracker.leaveGroup}

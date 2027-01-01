@@ -337,6 +337,7 @@ export interface StudyStore {
   timer: TimerState;
   activeGroupId: string | null;
   groups: StudyGroup[];
+  dailyHistory?: Record<string, number>;
   pendingSync: boolean;
   lastSyncedAt: string | null;
   supabaseOverride?: unknown;
@@ -348,6 +349,7 @@ export interface PublicStudyState {
   timer: TimerState;
   activeGroupId: string | null;
   groups: StudyGroup[];
+  dailyHistory?: Record<string, number>;
   supabaseConfigured: boolean;
   lastSyncedAt: string | null;
   pendingSync: boolean;
@@ -380,6 +382,34 @@ export interface GroupBoardEntry extends GroupBoardMember {
 export interface GroupBoard {
   group: GroupBoardGroup;
   members: GroupBoardMember[];
+}
+
+export interface DailyStudyLog {
+  user_id: string;
+  study_day: string;
+  accumulated_seconds: number;
+}
+
+export interface DailyStudyLogInput {
+  study_day: string;
+  accumulated_seconds: number;
+}
+
+export interface GroupWeeklyBoard {
+  group: GroupBoardGroup;
+  week_start: string;
+  week_end: string;
+  members: GroupBoardMember[];
+  logs: DailyStudyLog[];
+}
+
+export interface WeeklyMemberRow {
+  user_id: string;
+  display_name: string;
+  effectiveStatus: TimerStatus;
+  subject: string;
+  dailySecondsByDay: Record<string, number>;
+  totalSeconds: number;
 }
 
 export interface SyncPayload {
@@ -471,6 +501,15 @@ export interface StudyBoardResult {
   state: PublicStudyState;
 }
 
+export interface StudyWeeklyBoardResult {
+  ok: boolean;
+  error?: string;
+  offline?: boolean;
+  removed?: boolean;
+  board?: GroupWeeklyBoard;
+  state: PublicStudyState;
+}
+
 export interface WindowApi {
   platform: string;
   loadData: () => Promise<DataLoadResult>;
@@ -504,6 +543,7 @@ export interface WindowApi {
   studyLeaveGroup?: (groupId?: string | null) => Promise<StudyGroupActionResult>;
   studyRefreshGroups?: () => Promise<StudyGroupsRefreshResult>;
   studyGetBoard?: (groupId?: string | null) => Promise<StudyBoardResult>;
+  studyGetWeeklyBoard?: (payload: { groupId?: string | null; weekStart: string }) => Promise<StudyWeeklyBoardResult>;
 }
 
 declare global {

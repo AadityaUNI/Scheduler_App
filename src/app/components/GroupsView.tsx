@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Pause,
   Pencil,
@@ -11,6 +13,7 @@ import {
   Trash2,
   WifiOff,
 } from 'lucide-react';
+import * as Logic from '../../shared/logic';
 import * as StudyTimer from '../../shared/study-timer';
 import type {
   Goal,
@@ -19,7 +22,7 @@ import type {
   StudySession,
   TimerSessionPatch,
 } from '../../shared/types';
-import { plural, type StudyUiState } from '../hooks/useStudyTracker';
+import { plural, type GroupsBoardMode, type StudyUiState } from '../hooks/useStudyTracker';
 import { ConfirmDialog, Modal } from './Modal';
 
 function memberInitials(name: string): string {
@@ -45,10 +48,29 @@ function parseTimeInputOnDay(baseEpochMs: number, hhmm: string): number | null {
   return d.getTime();
 }
 
+// Placeholder for days later this week that haven't happened yet.
+function FutureDayCell() {
+  return (
+    <td className="num study-weekly-cell is-future" title="Upcoming" aria-label="Upcoming">
+      –
+    </td>
+  );
+}
+
+function weeklyTitle(weekStart: string, curWeekStart: string): string {
+  if (weekStart === curWeekStart) return 'This week';
+  if (weekStart === Logic.addDays(curWeekStart, -7)) return 'Last week';
+  return `Week of ${Logic.formatWeekRange(weekStart)}`;
+}
+
 export interface GroupsViewProps {
   study: StudyUiState;
   goals: Goal[];
   hasInFlightSaves: boolean;
+  boardMode?: GroupsBoardMode;
+  onBoardModeChange?: (mode: GroupsBoardMode) => void;
+  weekStart?: string;
+  onWeekChange?: (weekStart: string) => void;
   onStart: () => void;
   onPause: () => void;
   onResume: () => void;
@@ -63,6 +85,7 @@ export interface GroupsViewProps {
   onDeleteSession: (sessionId: string) => void;
   onSelectGroup: (groupId: string) => void;
   onRefreshBoard: () => void;
+  onRefreshWeeklyBoard?: () => void;
   onCreateGroup: (name: string) => Promise<{ ok: boolean; error?: string }>;
   onJoinGroup: (inviteCode: string) => Promise<{ ok: boolean; error?: string }>;
   onLeaveGroup: (groupId: string, groupName: string) => void;
@@ -74,6 +97,10 @@ export function GroupsView({
   study,
   goals,
   hasInFlightSaves,
+  boardMode = 'today',
+  onBoardModeChange,
+  weekStart: weekStartProp,
+  onWeekChange,
   onStart,
   onPause,
   onResume,
@@ -85,6 +112,7 @@ export function GroupsView({
   onDeleteSession,
   onSelectGroup,
   onRefreshBoard,
+  onRefreshWeeklyBoard,
   onCreateGroup,
   onJoinGroup,
   onLeaveGroup,
@@ -112,10 +140,10 @@ export function GroupsView({
     const board = study.board;
     if (!board || !Array.isArray(board.members)) return [];
     const uid = study.profile.userId;
-    if (!uid || (!hasInFlightSaves && !study.pendingSync)) return board.members;
+    if (!uid) return board.members;
     const payload = StudyTimer.syncPayload(timer, study.profile.displayName, nowMs);
     return board.members.map((m) => (m.user_id === uid ? { ...m, ...payload } : m));
-  }, [study.board, study.profile, study.pendingSync, hasInFlightSaves, timer, nowMs]);
+  }, [study.board, study.profile.userId, study.profile.displayName, hasInFlightSaves, timer, nowMs]);
 
   const hasBoardForGroup = Boolean(
     activeGroup && study.board && study.board.group && study.board.group.id === activeGroup.id
@@ -126,6 +154,64 @@ export function GroupsView({
   );
   const maxBoardSeconds = Math.max(3600, ...sortedMembers.map((m) => m.liveSeconds));
   const studyingCount = sortedMembers.filter((m) => m.effectiveStatus === 'studying').length;
+
+  const curWeekStart = Logic.weekStart(timer.day);
+  const effectiveWeekStart =
+    weekStartProp && Logic.isValidISODate(weekStartProp)
+      ? Logic.weekStart(weekStartProp)
+      : curWeekStart;
+  const weekDays = useMemo(() => StudyTimer.weekDays(effectiveWeekStart), [effectiveWeekStart]);
+  const hasWeeklyBoard = Boolean(
+    activeGroup &&
+    study.weeklyBoard &&
+    study.weeklyBoard.group &&
+    study.weeklyBoard.group.id === activeGroup.id &&
+    study.weeklyBoard.week_start === effectiveWeekStart
+  );
+  const weeklyRows = useMemo(() => {
+    if (!hasWeeklyBoard || !study.weeklyBoard) return [];
+    return StudyTimer.buildWeeklyMemberRows({
+      members: study.weeklyBoard.members,
+      logs: study.weeklyBoard.logs,
+      weekStart: effectiveWeekStart,
+      currentStudyDay: timer.day,
+      nowMs,
+      selfUserId: study.profile.userId,
+      selfTimer: timer,
+      selfDailyHistory: study.dailyHistory,
+    });
+  }, [
+    hasWeeklyBoard,
+    study.weeklyBoard,
+    effectiveWeekStart,
+    timer,
+    nowMs,
+    study.profile.userId,
+    study.dailyHistory,
+  ]);
+  const weeklyStudyingCount = weeklyRows.filter((r) => r.effectiveStatus === 'studying').length;
+  const weeklyDayTotals = useMemo(() => {
+    const totals: Record<string, number> = {};
+    for (const day of weekDays) totals[day] = 0;
+    for (const row of weeklyRows) {
+      for (const day of weekDays) {
+        totals[day] += row.dailySecondsByDay[day] || 0;
+      }
+    }
+    return totals;
+  }, [weekDays, weeklyRows]);
+  const grandWeeklyTotal = useMemo(
+    () => weeklyRows.reduce((acc, row) => acc + row.totalSeconds, 0),
+    [weeklyRows]
+  );
+
+  const handleRefresh = () => {
+    if (boardMode === 'weekly') {
+      (onRefreshWeeklyBoard || onRefreshBoard)();
+    } else {
+      onRefreshBoard();
+    }
+  };
 
   const statusLabel =
     timer.status === 'studying' ? 'Studying' : timer.status === 'break' ? 'On break' : 'Idle';
@@ -394,14 +480,38 @@ export function GroupsView({
                     <div className="study-group-title">
                       <h2>{activeGroup.name}</h2>
                       <p id="study-group-summary" className="study-group-summary">
-                        {hasBoardForGroup
-                          ? `${studyingCount} studying · ${plural(sortedMembers.length, 'member')}`
-                          : study.boardLoading
-                            ? 'Loading group…'
-                            : 'Cached group'}
+                        {boardMode === 'weekly'
+                          ? hasWeeklyBoard
+                            ? `${weeklyStudyingCount} studying · ${plural(weeklyRows.length, 'member')}`
+                            : study.weeklyBoardLoading
+                              ? 'Loading week…'
+                              : 'Weekly breakdown'
+                          : hasBoardForGroup
+                            ? `${studyingCount} studying · ${plural(sortedMembers.length, 'member')}`
+                            : study.boardLoading
+                              ? 'Loading group…'
+                              : 'Cached group'}
                       </p>
                     </div>
                     <div className="study-group-tools">
+                      <div className="sub-seg study-board-seg" role="tablist" aria-label="Board view">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={boardMode === 'today'}
+                          onClick={() => onBoardModeChange?.('today')}
+                        >
+                          Today
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={boardMode === 'weekly'}
+                          onClick={() => onBoardModeChange?.('weekly')}
+                        >
+                          Weekly
+                        </button>
+                      </div>
                       <button
                         type="button"
                         className="study-code-btn"
@@ -414,9 +524,9 @@ export function GroupsView({
                       <button
                         type="button"
                         className="icon-btn"
-                        title="Refresh leaderboard"
-                        aria-label="Refresh leaderboard"
-                        onClick={onRefreshBoard}
+                        title={boardMode === 'weekly' ? 'Refresh weekly breakdown' : 'Refresh leaderboard'}
+                        aria-label={boardMode === 'weekly' ? 'Refresh weekly breakdown' : 'Refresh leaderboard'}
+                        onClick={handleRefresh}
                       >
                         <RefreshCw size={16} aria-hidden="true" />
                       </button>
@@ -430,66 +540,250 @@ export function GroupsView({
                     </div>
                   </div>
 
-                  {study.boardError && hasBoardForGroup ? (
-                    <p className="study-inline-err">{study.boardError}</p>
-                  ) : null}
-
-                  {study.boardError && !hasBoardForGroup ? (
-                    <div className="study-board-msg">
-                      <p>{study.boardError}</p>
-                      <button type="button" className="btn btn-sm" onClick={onRefreshBoard}>
-                        Retry
-                      </button>
-                    </div>
-                  ) : !hasBoardForGroup && study.boardLoading ? (
-                    <div className="study-board-msg">
-                      <p>Loading leaderboard…</p>
-                    </div>
-                  ) : !sortedMembers.length ? (
-                    <div className="study-board-msg">
-                      <p>No activity recorded yet today.</p>
-                    </div>
-                  ) : (
-                    <ul id="study-board-list" className="study-board">
-                      {sortedMembers.map((m) => {
-                        const isYou = m.user_id === study.profile.userId;
-                        const statusText =
-                          m.effectiveStatus === 'studying'
-                            ? `Studying${m.subject ? ` · ${m.subject}` : ''}`
-                            : m.effectiveStatus === 'break'
-                              ? `On break${m.subject ? ` · ${m.subject}` : ''}`
-                              : 'Idle';
-                        const pct =
-                          m.liveSeconds > 0
-                            ? Math.max(4, Math.round((m.liveSeconds / maxBoardSeconds) * 100))
-                            : 0;
-                        return (
-                          <li
-                            key={m.user_id}
-                            className={`study-member ${m.effectiveStatus}${isYou ? ' is-you' : ''}`}
+                  {boardMode === 'weekly' ? (
+                    <>
+                      <div className="study-week-bar">
+                        <div>
+                          <h3>{weeklyTitle(effectiveWeekStart, curWeekStart)}</h3>
+                          <p className="study-week-range">
+                            {Logic.formatWeekRange(effectiveWeekStart)}
+                            {hasWeeklyBoard
+                              ? ` · Team total ${StudyTimer.formatShortDuration(grandWeeklyTotal)}`
+                              : ''}
+                          </p>
+                        </div>
+                        <div className="plan-toolbar-actions week-nav">
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="Previous week"
+                            aria-label="Previous week"
+                            onClick={() => onWeekChange?.(Logic.addDays(effectiveWeekStart, -7))}
                           >
-                            <div className={`study-avatar ${m.effectiveStatus}`} aria-hidden="true">
-                              {memberInitials(m.display_name)}
-                            </div>
-                            <div className="study-member-info">
-                              <div className="study-member-top">
-                                <span className="study-member-name">
-                                  {m.display_name}
-                                  {isYou ? <span className="study-you-tag">You</span> : null}
-                                </span>
-                                <span className="study-member-clock num">
-                                  {StudyTimer.formatClockHMS(m.liveSeconds)}
-                                </span>
-                              </div>
-                              <div className="study-member-sub">{statusText}</div>
-                              <div className="study-member-meter">
-                                <i style={{ width: `${pct}%` }} />
-                              </div>
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
+                            <ChevronLeft size={16} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={effectiveWeekStart === curWeekStart}
+                            onClick={() => onWeekChange?.(curWeekStart)}
+                          >
+                            This week
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="Next week"
+                            aria-label="Next week"
+                            disabled={effectiveWeekStart >= curWeekStart}
+                            onClick={() => onWeekChange?.(Logic.addDays(effectiveWeekStart, 7))}
+                          >
+                            <ChevronRight size={16} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {study.weeklyBoardError && hasWeeklyBoard ? (
+                        <p className="study-inline-err">{study.weeklyBoardError}</p>
+                      ) : null}
+
+                      {study.weeklyBoardError && !hasWeeklyBoard ? (
+                        <div className="study-board-msg">
+                          <p>{study.weeklyBoardError}</p>
+                          <button type="button" className="btn btn-sm" onClick={handleRefresh}>
+                            Retry
+                          </button>
+                        </div>
+                      ) : !hasWeeklyBoard && study.weeklyBoardLoading ? (
+                        <div className="study-board-msg">
+                          <p>Loading weekly breakdown…</p>
+                        </div>
+                      ) : !hasWeeklyBoard ? (
+                        <div className="study-board-msg">
+                          <p>Weekly breakdown unavailable.</p>
+                          <button type="button" className="btn btn-sm" onClick={handleRefresh}>
+                            Retry
+                          </button>
+                        </div>
+                      ) : !weeklyRows.length ? (
+                        <div className="study-board-msg">
+                          <p>No activity recorded this week.</p>
+                        </div>
+                      ) : (
+                        <div className="study-weekly-table-wrap">
+                          <table className="study-weekly-table" aria-label="Weekly group study hours">
+                            <thead>
+                              <tr>
+                                <th scope="col" className="study-weekly-member-col">
+                                  Member
+                                </th>
+                                {weekDays.map((day, idx) => (
+                                  <th
+                                    key={day}
+                                    scope="col"
+                                    className={`num study-weekly-day-col${day === timer.day ? ' is-today' : ''}`}
+                                  >
+                                    <span className="study-weekly-dow">
+                                      {Logic.WEEKDAYS_MON[idx]}
+                                    </span>
+                                    <span className="study-weekly-dom">
+                                      {Logic.parseISODate(day).getDate()}
+                                    </span>
+                                  </th>
+                                ))}
+                                <th scope="col" className="num study-weekly-total-col">
+                                  Total
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {weeklyRows.map((row) => {
+                                const isYou = row.user_id === study.profile.userId;
+                                return (
+                                  <tr key={row.user_id} className={isYou ? 'is-you' : undefined}>
+                                    <th scope="row" className="study-weekly-member-cell">
+                                      <div className="study-weekly-member">
+                                        <span
+                                          className={`study-avatar-sm ${row.effectiveStatus}`}
+                                          aria-hidden="true"
+                                        >
+                                          {memberInitials(row.display_name)}
+                                        </span>
+                                        <span className="study-weekly-member-name">
+                                          {row.display_name}
+                                        </span>
+                                        {isYou ? <span className="study-you-tag">You</span> : null}
+                                        {row.effectiveStatus === 'studying' ? (
+                                          <span
+                                            className="study-weekly-dot"
+                                            title={
+                                              row.subject
+                                                ? `Studying · ${row.subject}`
+                                                : 'Studying'
+                                            }
+                                            aria-label="Currently studying"
+                                          />
+                                        ) : null}
+                                      </div>
+                                    </th>
+                                    {weekDays.map((day) => {
+                                      if (day > timer.day) return <FutureDayCell key={day} />;
+                                      const secs = row.dailySecondsByDay[day] || 0;
+                                      const lvl = secs > 0 ? Logic.heatLevel(secs / 3600) : 0;
+                                      return (
+                                        <td
+                                          key={day}
+                                          className={`num study-weekly-cell${secs === 0 ? ' is-zero' : ` has-time heat-${lvl}`}${day === timer.day ? ' is-today' : ''}`}
+                                          title={StudyTimer.formatClockHMS(secs)}
+                                        >
+                                          {StudyTimer.formatShortDuration(secs)}
+                                        </td>
+                                      );
+                                    })}
+                                    <td
+                                      className={`num study-weekly-total-cell${row.totalSeconds === 0 ? ' is-zero' : ''}`}
+                                      title={StudyTimer.formatClockHMS(row.totalSeconds)}
+                                    >
+                                      {StudyTimer.formatShortDuration(row.totalSeconds)}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                            <tfoot>
+                              <tr className="study-weekly-foot">
+                                <th scope="row" className="study-weekly-member-cell">
+                                  Team total
+                                </th>
+                                {weekDays.map((day) => {
+                                  if (day > timer.day) return <FutureDayCell key={day} />;
+                                  const secs = weeklyDayTotals[day] || 0;
+                                  return (
+                                    <td
+                                      key={day}
+                                      className={`num study-weekly-cell${secs === 0 ? ' is-zero' : ''}${day === timer.day ? ' is-today' : ''}`}
+                                      title={StudyTimer.formatClockHMS(secs)}
+                                    >
+                                      {StudyTimer.formatShortDuration(secs)}
+                                    </td>
+                                  );
+                                })}
+                                <td
+                                  className={`num study-weekly-total-cell${grandWeeklyTotal === 0 ? ' is-zero' : ''}`}
+                                  title={StudyTimer.formatClockHMS(grandWeeklyTotal)}
+                                >
+                                  {StudyTimer.formatShortDuration(grandWeeklyTotal)}
+                                </td>
+                              </tr>
+                            </tfoot>
+                          </table>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {study.boardError && hasBoardForGroup ? (
+                        <p className="study-inline-err">{study.boardError}</p>
+                      ) : null}
+
+                      {study.boardError && !hasBoardForGroup ? (
+                        <div className="study-board-msg">
+                          <p>{study.boardError}</p>
+                          <button type="button" className="btn btn-sm" onClick={onRefreshBoard}>
+                            Retry
+                          </button>
+                        </div>
+                      ) : !hasBoardForGroup && study.boardLoading ? (
+                        <div className="study-board-msg">
+                          <p>Loading leaderboard…</p>
+                        </div>
+                      ) : !sortedMembers.length ? (
+                        <div className="study-board-msg">
+                          <p>No activity recorded yet today.</p>
+                        </div>
+                      ) : (
+                        <ul id="study-board-list" className="study-board">
+                          {sortedMembers.map((m) => {
+                            const isYou = m.user_id === study.profile.userId;
+                            const statusText =
+                              m.effectiveStatus === 'studying'
+                                ? `Studying${m.subject ? ` · ${m.subject}` : ''}`
+                                : m.effectiveStatus === 'break'
+                                  ? `On break${m.subject ? ` · ${m.subject}` : ''}`
+                                  : 'Idle';
+                            const pct =
+                              m.liveSeconds > 0
+                                ? Math.max(4, Math.round((m.liveSeconds / maxBoardSeconds) * 100))
+                                : 0;
+                            return (
+                              <li
+                                key={m.user_id}
+                                className={`study-member ${m.effectiveStatus}${isYou ? ' is-you' : ''}`}
+                              >
+                                <div className={`study-avatar ${m.effectiveStatus}`} aria-hidden="true">
+                                  {memberInitials(m.display_name)}
+                                </div>
+                                <div className="study-member-info">
+                                  <div className="study-member-top">
+                                    <span className="study-member-name">
+                                      {m.display_name}
+                                      {isYou ? <span className="study-you-tag">You</span> : null}
+                                    </span>
+                                    <span className="study-member-clock num">
+                                      {StudyTimer.formatClockHMS(m.liveSeconds)}
+                                    </span>
+                                  </div>
+                                  <div className="study-member-sub">{statusText}</div>
+                                  <div className="study-member-meter">
+                                    <i style={{ width: `${pct}%` }} />
+                                  </div>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </>
                   )}
                 </>
               )}
@@ -501,7 +795,7 @@ export function GroupsView({
       {/* Modals */}
       <DisplayNameModal
         open={nameModalOpen}
-        currentName={study.profile.displayName || 'Tel Aviv'}
+        currentName={study.profile.displayName || 'Andrew Tate'}
         onClose={() => setNameModalOpen(false)}
         onSave={onUpdateDisplayName}
       />

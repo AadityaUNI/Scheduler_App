@@ -437,4 +437,197 @@ describe('study-timer', () => {
     // Deleting a missing session is a safe no-op
     expect(T.deleteTimerSession(afterDelete, 'nope', t2).dailySeconds).toBe(1800);
   });
+
+  it('finalizedDaySeconds and recordTimerInHistory capture 6:00 AM rollover boundaries accurately', () => {
+    // Studying started at 05:30 on 2027-01-02 (still study day 2027-01-01), with 1800s already accumulated.
+    const startBefore = new Date(2027, 0, 2, 5, 30, 0).getTime();
+    const oneSecBeforeReset = new Date(2027, 0, 2, 5, 59, 59).getTime();
+    const atExactReset = new Date(2027, 0, 2, 6, 0, 0).getTime();
+    const twentyMinAfterReset = new Date(2027, 0, 2, 6, 20, 0).getTime();
+
+    let active = { ...T.emptyTimer(startBefore), dailySeconds: 1800 };
+    active = T.startTimer(active, { subject: 'Systems' }, startBefore);
+
+    // At 05:59:59, still on 2027-01-01: 1800 + 1799s = 3599s
+    expect(T.finalizedDaySeconds(active, oneSecBeforeReset)).toEqual({
+      day: '2027-01-01',
+      seconds: 3599,
+    });
+
+    // At 06:00:00 and 06:20:00, pre-rollover active session for 2027-01-01 is capped at 06:00:00 (30m = 1800s -> 3600s total)
+    expect(T.finalizedDaySeconds(active, atExactReset)).toEqual({
+      day: '2027-01-01',
+      seconds: 3600,
+    });
+    expect(T.finalizedDaySeconds(active, twentyMinAfterReset)).toEqual({
+      day: '2027-01-01',
+      seconds: 3600,
+    });
+
+    // Post-06:00 carried into 2027-01-02 has 20m = 1200s at 06:20:00
+    const carried = T.rolloverTimer(active, twentyMinAfterReset);
+    expect(carried.day).toBe('2027-01-02');
+    expect(T.todayTotalSeconds(carried, twentyMinAfterReset)).toBe(1200);
+
+    // recordTimerInHistory saves finalized previous day and updates current day when edited down to 0
+    let hist = T.recordTimerInHistory({}, active, twentyMinAfterReset);
+    expect(hist['2027-01-01']).toBe(3600);
+
+    // Paused timer across 6:00 AM keeps dailySeconds + sessionSeconds without extra wall time
+    let paused = { ...T.emptyTimer(startBefore), dailySeconds: 900 };
+    paused = T.startTimer(paused, { subject: 'Math' }, startBefore);
+    paused = T.pauseTimer(paused, startBefore + 600_000); // +600s = 1500s
+    expect(T.finalizedDaySeconds(paused, twentyMinAfterReset)).toEqual({
+      day: '2027-01-01',
+      seconds: 1500,
+    });
+
+    // Editing/deleting all sessions on current day down to 0 overwrites existing entry in history
+    const day2Start = new Date(2027, 0, 2, 10, 0, 0).getTime();
+    let day2 = T.startTimer(T.emptyTimer(day2Start), { subject: 'DP' }, day2Start);
+    day2 = T.stopTimer(day2, { id: 's_del' }, day2Start + 1800_000).timer;
+    hist = T.recordTimerInHistory(hist, day2, day2Start + 1800_000);
+    expect(hist['2027-01-02']).toBe(1800);
+
+    const zeroed = T.deleteTimerSession(day2, 's_del', day2Start + 1800_000);
+    hist = T.recordTimerInHistory(hist, zeroed, day2Start + 1800_000);
+    expect(hist['2027-01-02']).toBe(0);
+
+    const entries = T.historyLogEntries(hist, zeroed, day2Start + 1800_000);
+    expect(entries).toEqual([
+      { study_day: '2027-01-02', accumulated_seconds: 0 },
+      { study_day: '2027-01-01', accumulated_seconds: 3600 },
+    ]);
+  });
+
+  it('weekDays aligns any date to Mon-Sun local dates', () => {
+    // 2027-01-01 is Friday; its Monday is 2026-12-28 and Sunday is 2027-01-03
+    expect(T.weekDays('2027-01-01')).toEqual([
+      '2026-12-28',
+      '2026-12-29',
+      '2026-12-30',
+      '2026-12-31',
+      '2027-01-01',
+      '2027-01-02',
+      '2027-01-03',
+    ]);
+    // Sunday 2027-01-03 maps to the same Mon-Sun week
+    expect(T.weekDays('2027-01-03')[0]).toBe('2026-12-28');
+    expect(T.weekDays('2027-01-03')[6]).toBe('2027-01-03');
+  });
+
+  it('buildWeeklyMemberRows buckets Mon-Sun, handles live ticking, stale peers, zero states, session edits, and sorting', () => {
+    const nowMs = new Date(2027, 0, 1, 14, 0, 0).getTime(); // Fri 2027-01-01 14:00 (study_day 2027-01-01)
+    const weekStart = '2026-12-28';
+    const currentStudyDay = '2027-01-01';
+
+    // Self has 1800s logged earlier today, currently studying for 10m (600s) -> 2400s live today,
+    // plus 7200s on Mon (2026-12-28) and 3600s on Wed (2026-12-30) in selfDailyHistory.
+    let selfTimer = { ...T.emptyTimer(nowMs), dailySeconds: 1800 };
+    selfTimer = T.startTimer(selfTimer, { subject: 'Graphs' }, nowMs - 600_000);
+
+    const members = [
+      {
+        user_id: 'self-u1',
+        display_name: 'Aaditya',
+        study_day: currentStudyDay,
+        accumulated_seconds: 100, // stale server copy should be overridden by selfTimer
+        status: 'idle' as const,
+        started_at: null,
+        subject: 'Old Subject',
+      },
+      {
+        user_id: 'peer-active',
+        display_name: 'Maya',
+        study_day: currentStudyDay,
+        accumulated_seconds: 3600,
+        status: 'studying' as const,
+        started_at: new Date(nowMs - 900_000).toISOString(), // +15m = 4500s live today
+        subject: 'USACO',
+      },
+      {
+        user_id: 'peer-stale',
+        display_name: 'Ben',
+        study_day: '2026-12-30', // stale study_day -> 0s for today, preserves earlier days from logs
+        accumulated_seconds: 9999,
+        status: 'studying' as const,
+        started_at: new Date(nowMs - 60_000).toISOString(),
+        subject: 'DP',
+      },
+      {
+        user_id: 'peer-zero',
+        display_name: 'Zoe',
+        study_day: '2026-12-29',
+        accumulated_seconds: 0,
+        status: 'idle' as const,
+        started_at: null,
+        subject: '',
+      },
+    ];
+
+    const logs = [
+      { user_id: 'self-u1', study_day: '2026-12-28', accumulated_seconds: 7200 },
+      { user_id: 'peer-active', study_day: '2026-12-29', accumulated_seconds: 10800 },
+      { user_id: 'peer-stale', study_day: '2026-12-29', accumulated_seconds: 3600 },
+      { user_id: 'peer-stale', study_day: '2026-12-30', accumulated_seconds: 5400 },
+    ];
+
+    const rows = T.buildWeeklyMemberRows({
+      members,
+      logs,
+      weekStart,
+      currentStudyDay,
+      nowMs,
+      selfUserId: 'self-u1',
+      selfTimer,
+      selfDailyHistory: { '2026-12-28': 7200, '2026-12-30': 3600 },
+    });
+
+    // Weekly totals: Maya = 10800 + 4500 = 15300, Aaditya = 7200 + 3600 + 2400 = 13200, Ben = 3600 + 5400 = 9000, Zoe = 0
+    expect(rows.map((r) => r.user_id)).toEqual(['peer-active', 'self-u1', 'peer-stale', 'peer-zero']);
+    expect(rows[0].totalSeconds).toBe(15300);
+    expect(rows[0].dailySecondsByDay['2027-01-01']).toBe(4500);
+    expect(rows[0].effectiveStatus).toBe('studying');
+
+    // Optimistic self overrides
+    const selfRow = rows[1];
+    expect(selfRow.effectiveStatus).toBe('studying');
+    expect(selfRow.subject).toBe('Graphs');
+    expect(selfRow.dailySecondsByDay['2026-12-28']).toBe(7200);
+    expect(selfRow.dailySecondsByDay['2026-12-29']).toBe(0);
+    expect(selfRow.dailySecondsByDay['2026-12-30']).toBe(3600);
+    expect(selfRow.dailySecondsByDay['2027-01-01']).toBe(2400);
+    expect(selfRow.totalSeconds).toBe(13200);
+
+    // Stale peer has 0 today, preserves Mon-Thu logs
+    const staleRow = rows[2];
+    expect(staleRow.effectiveStatus).toBe('idle');
+    expect(staleRow.dailySecondsByDay['2026-12-29']).toBe(3600);
+    expect(staleRow.dailySecondsByDay['2026-12-30']).toBe(5400);
+    expect(staleRow.dailySecondsByDay['2027-01-01']).toBe(0);
+    expect(staleRow.totalSeconds).toBe(9000);
+
+    // Zero-activity member has 0 across all 7 days
+    const zeroRow = rows[3];
+    expect(Object.values(zeroRow.dailySecondsByDay)).toEqual([0, 0, 0, 0, 0, 0, 0]);
+    expect(zeroRow.totalSeconds).toBe(0);
+
+    // Deleting a session on self down to 0 immediately updates weekly total & today's bucket
+    let dayTimer = T.startTimer(T.emptyTimer(nowMs), { subject: 'Temp' }, nowMs - 1800_000);
+    dayTimer = T.stopTimer(dayTimer, { id: 'del_me' }, nowMs).timer;
+    const deletedTimer = T.deleteTimerSession(dayTimer, 'del_me', nowMs);
+    const updatedHistory = T.recordTimerInHistory({ '2026-12-28': 7200, '2027-01-01': 1800 }, deletedTimer, nowMs);
+    const afterDeleteRows = T.buildWeeklyMemberRows({
+      members: [members[0]],
+      logs: [{ user_id: 'self-u1', study_day: '2027-01-01', accumulated_seconds: 1800 }],
+      weekStart,
+      currentStudyDay,
+      nowMs,
+      selfUserId: 'self-u1',
+      selfTimer: deletedTimer,
+      selfDailyHistory: updatedHistory,
+    });
+    expect(afterDeleteRows[0].dailySecondsByDay['2027-01-01']).toBe(0);
+    expect(afterDeleteRows[0].totalSeconds).toBe(7200);
+  });
 });

@@ -7,6 +7,7 @@ import type {
   Entry,
   Goal,
   GroupBoard,
+  GroupWeeklyBoard,
   LevelId,
   Problem,
   PublicStudyState,
@@ -20,6 +21,7 @@ import type {
 export type GlobalView = 'schedule' | 'goals-log' | 'practice' | 'tasks' | 'groups';
 export type ScheduleSubTab = 'plan' | 'timetable';
 export type GoalsLogSubTab = 'goals' | 'logged';
+export type GroupsBoardMode = 'today' | 'weekly';
 export type ThemeMode = 'light' | 'dark';
 
 export interface ToastItem {
@@ -34,6 +36,9 @@ export interface StudyUiState extends PublicStudyState {
   board: GroupBoard | null;
   boardLoading: boolean;
   boardError: string | null;
+  weeklyBoard: GroupWeeklyBoard | null;
+  weeklyBoardLoading: boolean;
+  weeklyBoardError: string | null;
 }
 
 export interface EntryModalRequest {
@@ -67,6 +72,7 @@ function emptyStudyUiState(): StudyUiState {
     timer: StudyTimer.emptyTimer(),
     activeGroupId: null,
     groups: [],
+    dailyHistory: {},
     supabaseConfigured: true,
     lastSyncedAt: null,
     pendingSync: false,
@@ -75,6 +81,9 @@ function emptyStudyUiState(): StudyUiState {
     board: null,
     boardLoading: false,
     boardError: null,
+    weeklyBoard: null,
+    weeklyBoardLoading: false,
+    weeklyBoardError: null,
   };
 }
 
@@ -113,6 +122,10 @@ export function useStudyTracker() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
   const [study, setStudy] = useState<StudyUiState>(() => emptyStudyUiState());
+  const [groupsBoardMode, setGroupsBoardMode] = useState<GroupsBoardMode>('today');
+  const [weeklyWeekStart, setWeeklyWeekStart] = useState<string>(() =>
+    Logic.weekStart(StudyTimer.studyDayKey())
+  );
   const [entryModal, setEntryModal] = useState<EntryModalRequest | null>(null);
 
   const dataRef = useRef(data);
@@ -123,6 +136,14 @@ export function useStudyTracker() {
   viewRef.current = view;
   const todayRef = useRef(today);
   todayRef.current = today;
+  const groupsBoardModeRef = useRef<GroupsBoardMode>(groupsBoardMode);
+  groupsBoardModeRef.current = groupsBoardMode;
+  const weeklyWeekStartRef = useRef<string>(weeklyWeekStart);
+  weeklyWeekStartRef.current = weeklyWeekStart;
+  const activeGroupIdRef = useRef<string | null>(study.activeGroupId);
+  activeGroupIdRef.current = study.activeGroupId;
+  const weeklyBoardReqRef = useRef(0);
+  const prevCurStudyWeekRef = useRef<string>(Logic.weekStart(study.timer.day));
 
   const inFlightTimerSavesRef = useRef(0);
   const subjectFocusedRef = useRef(false);
@@ -205,14 +226,17 @@ export function useStudyTracker() {
 
       const nextGroups = Array.isArray(payload.groups) ? payload.groups : prev.groups;
       const nextActiveGroupId =
-        payload.activeGroupId !== undefined ? payload.activeGroupId : prev.activeGroupId;
+        (payload.activeGroupId !== undefined ? payload.activeGroupId : prev.activeGroupId) ||
+        nextGroups[0]?.id ||
+        null;
 
       return {
         ...prev,
         version: nextVersion,
         profile: payload.profile || prev.profile,
-        activeGroupId: nextActiveGroupId || nextGroups[0]?.id || null,
+        activeGroupId: nextActiveGroupId,
         groups: nextGroups,
+        dailyHistory: payload.dailyHistory !== undefined ? payload.dailyHistory : prev.dailyHistory,
         supabaseConfigured:
           payload.supabaseConfigured !== undefined ? payload.supabaseConfigured : prev.supabaseConfigured,
         lastSyncedAt: payload.lastSyncedAt !== undefined ? payload.lastSyncedAt : prev.lastSyncedAt,
@@ -271,7 +295,7 @@ export function useStudyTracker() {
       const cur = studyRef.current;
       if (!cur.groups.length) return;
       const targetId =
-        explicitId || cur.activeGroupId || cur.groups[0]?.id || null;
+        explicitId || activeGroupIdRef.current || cur.activeGroupId || cur.groups[0]?.id || null;
       if (!targetId) return;
 
       if (!silent) {
@@ -314,6 +338,153 @@ export function useStudyTracker() {
     [applyStudyState, showToast]
   );
 
+  // Fetches weekly study hours for the active group and week while discarding stale responses.
+  const refreshWeeklyBoard = useCallback(
+    async (
+      weekStart?: string,
+      { silent = false, groupId: explicitId }: { silent?: boolean; groupId?: string | null } = {}
+    ) => {
+      if (!window.api?.studyGetWeeklyBoard) return;
+      const cur = studyRef.current;
+      if (!cur.groups.length) return;
+      const targetId =
+        explicitId || activeGroupIdRef.current || cur.activeGroupId || cur.groups[0]?.id || null;
+      if (!targetId) return;
+
+      const normalizedWeek = Logic.weekStart(
+        Logic.isValidISODate(weekStart) ? weekStart : weeklyWeekStartRef.current
+      );
+      const reqId = ++weeklyBoardReqRef.current;
+
+      if (!silent) {
+        setStudy((prev) => ({
+          ...prev,
+          activeGroupId: targetId,
+          weeklyBoardLoading: true,
+          weeklyBoardError: null,
+        }));
+      }
+
+      try {
+        const res = await window.api.studyGetWeeklyBoard({
+          groupId: targetId,
+          weekStart: normalizedWeek,
+        });
+        const currentActiveId =
+          activeGroupIdRef.current || studyRef.current.activeGroupId || studyRef.current.groups[0]?.id || null;
+        if (
+          reqId !== weeklyBoardReqRef.current ||
+          targetId !== currentActiveId ||
+          normalizedWeek !== weeklyWeekStartRef.current
+        ) {
+          return;
+        }
+        if (res?.state) {
+          activeGroupIdRef.current = res.state.activeGroupId || res.state.groups?.[0]?.id || null;
+          applyStudyState(res.state, { allowTimer: false });
+        }
+        if (res?.ok && res.board) {
+          setStudy((prev) => ({
+            ...prev,
+            weeklyBoardLoading: false,
+            weeklyBoard: res.board || null,
+            weeklyBoardError: null,
+          }));
+        } else if (res?.removed) {
+          const msg = res.error || 'You are no longer a member of that group.';
+          setStudy((prev) => ({
+            ...prev,
+            weeklyBoardLoading: false,
+            weeklyBoard: null,
+            weeklyBoardError: msg,
+          }));
+          showToast(msg, 'error');
+        } else if (res?.error) {
+          setStudy((prev) => ({
+            ...prev,
+            weeklyBoardLoading: false,
+            weeklyBoardError: res.error || null,
+          }));
+          if (!silent) showToast(res.error, 'error');
+        } else {
+          setStudy((prev) => ({ ...prev, weeklyBoardLoading: false }));
+        }
+      } catch (err) {
+        const currentActiveId =
+          activeGroupIdRef.current || studyRef.current.activeGroupId || studyRef.current.groups[0]?.id || null;
+        if (
+          reqId !== weeklyBoardReqRef.current ||
+          targetId !== currentActiveId ||
+          normalizedWeek !== weeklyWeekStartRef.current
+        ) {
+          return;
+        }
+        setStudy((prev) => ({
+          ...prev,
+          weeklyBoardLoading: false,
+          weeklyBoardError: (err as Error).message,
+        }));
+      }
+    },
+    [applyStudyState, showToast]
+  );
+
+  // Follow 6:00 AM week rollover if the user was viewing "This week".
+  const curStudyWeek = Logic.weekStart(study.timer.day);
+  useEffect(() => {
+    if (weeklyWeekStart === prevCurStudyWeekRef.current && curStudyWeek !== prevCurStudyWeekRef.current) {
+      weeklyWeekStartRef.current = curStudyWeek;
+      setWeeklyWeekStart(curStudyWeek);
+      setStudy((prev) => ({ ...prev, weeklyBoard: null, weeklyBoardError: null }));
+      if (groupsBoardModeRef.current === 'weekly' && studyRef.current.groups.length > 0) {
+        void refreshWeeklyBoard(curStudyWeek, { silent: true });
+      }
+    }
+    prevCurStudyWeekRef.current = curStudyWeek;
+  }, [curStudyWeek, weeklyWeekStart, refreshWeeklyBoard]);
+
+  const changeGroupsBoardMode = useCallback(
+    (mode: GroupsBoardMode) => {
+      groupsBoardModeRef.current = mode;
+      setGroupsBoardMode(mode);
+      if (!studyRef.current.groups.length) return;
+      const cur = studyRef.current;
+      const targetId = activeGroupIdRef.current || cur.activeGroupId || cur.groups[0]?.id || null;
+      if (mode === 'weekly') {
+        const hasMatch = Boolean(
+          targetId &&
+          cur.weeklyBoard &&
+          cur.weeklyBoard.group.id === targetId &&
+          cur.weeklyBoard.week_start === weeklyWeekStartRef.current
+        );
+        void refreshWeeklyBoard(weeklyWeekStartRef.current, { silent: hasMatch });
+      } else {
+        const hasMatch = Boolean(targetId && cur.board && cur.board.group.id === targetId);
+        void refreshActiveBoard({ silent: hasMatch });
+      }
+    },
+    [refreshActiveBoard, refreshWeeklyBoard]
+  );
+
+  const changeWeeklyWeekStart = useCallback(
+    (weekStart: string) => {
+      const nextWeek = Logic.weekStart(
+        Logic.isValidISODate(weekStart) ? weekStart : Logic.weekStart(studyRef.current.timer.day)
+      );
+      weeklyWeekStartRef.current = nextWeek;
+      setWeeklyWeekStart(nextWeek);
+      setStudy((prev) => ({
+        ...prev,
+        weeklyBoard: prev.weeklyBoard?.week_start === nextWeek ? prev.weeklyBoard : null,
+        weeklyBoardError: null,
+      }));
+      if (studyRef.current.groups.length > 0 && groupsBoardModeRef.current === 'weekly') {
+        void refreshWeeklyBoard(nextWeek);
+      }
+    },
+    [refreshWeeklyBoard]
+  );
+
   // Navigate across the 5 global tabs and optional sub-tab.
   const navigateTo = useCallback(
     (nextView: GlobalView, subTab?: ScheduleSubTab | GoalsLogSubTab | TrackId) => {
@@ -325,10 +496,14 @@ export function useStudyTracker() {
       } else if (nextView === 'practice' && (subTab === 'leetcode' || subTab === 'usaco')) {
         setPracticeSubTab(subTab);
       } else if (nextView === 'groups' && studyRef.current.groups.length > 0) {
-        void refreshActiveBoard({ silent: true });
+        if (groupsBoardModeRef.current === 'weekly') {
+          void refreshWeeklyBoard(weeklyWeekStartRef.current, { silent: true });
+        } else {
+          void refreshActiveBoard({ silent: true });
+        }
       }
     },
-    [refreshActiveBoard]
+    [refreshActiveBoard, refreshWeeklyBoard]
   );
 
   // Initial load + IPC subscriptions.
@@ -354,6 +529,13 @@ export function useStudyTracker() {
           typeof rawStudy === 'object' && 'state' in rawStudy
             ? (rawStudy as unknown as { state: PublicStudyState }).state
             : rawStudy;
+        activeGroupIdRef.current = s?.activeGroupId || s?.groups?.[0]?.id || null;
+        if (s?.timer?.day && Logic.isValidISODate(s.timer.day)) {
+          const loadedWeek = Logic.weekStart(s.timer.day);
+          prevCurStudyWeekRef.current = loadedWeek;
+          weeklyWeekStartRef.current = loadedWeek;
+          setWeeklyWeekStart(loadedWeek);
+        }
         applyStudyState(s);
         subjectDraftRef.current = s?.timer?.subject || '';
       }
@@ -388,20 +570,44 @@ export function useStudyTracker() {
   useEffect(() => {
     const timerTick = setInterval(() => {
       const nowMs = Date.now();
-      const curTimer = studyRef.current.timer;
+      const curStudy = studyRef.current;
+      const curTimer = curStudy.timer;
       const rolled = StudyTimer.rolloverTimer(curTimer, nowMs);
       if (rolled.day !== curTimer.day) {
-        setStudy((prev) => ({ ...prev, timer: rolled }));
+        setStudy((prev) => ({
+          ...prev,
+          dailyHistory: StudyTimer.recordTimerInHistory(prev.dailyHistory, curTimer, nowMs),
+          timer: rolled,
+        }));
         void saveStudyTimer(rolled);
-      } else if (curTimer.status !== 'idle') {
-        setTickNow(nowMs);
+      } else {
+        const boardMembers =
+          groupsBoardModeRef.current === 'weekly'
+            ? curStudy.weeklyBoard?.members
+            : curStudy.board?.members;
+        const friendStudying =
+          viewRef.current === 'groups' &&
+          Boolean(
+            boardMembers?.some(
+              (m) => m.study_day === rolled.day && m.status === 'studying'
+            )
+          );
+        if (curTimer.status !== 'idle' || friendStudying) {
+          setTickNow(nowMs);
+        }
       }
     }, 1000);
 
     const boardPoll = setInterval(() => {
       const s = studyRef.current;
       if (!s.groups.length) return;
-      if (viewRef.current === 'groups' || s.timer.status === 'studying') {
+      if (viewRef.current === 'groups') {
+        if (groupsBoardModeRef.current === 'weekly') {
+          void refreshWeeklyBoard(weeklyWeekStartRef.current, { silent: true });
+        } else {
+          void refreshActiveBoard({ silent: true });
+        }
+      } else if (s.timer.status === 'studying') {
         void refreshActiveBoard({ silent: true });
       }
     }, 10 * 1000);
@@ -418,7 +624,7 @@ export function useStudyTracker() {
       clearInterval(boardPoll);
       clearInterval(dayTick);
     };
-  }, [refreshActiveBoard, saveStudyTimer]);
+  }, [refreshActiveBoard, refreshWeeklyBoard, saveStudyTimer]);
 
   // ---------- Goal & Entry Actions ----------
 
@@ -823,15 +1029,22 @@ export function useStudyTracker() {
   const selectStudyGroup = useCallback(
     (groupId: string) => {
       if (!groupId) return;
+      activeGroupIdRef.current = groupId;
       setStudy((prev) => ({
         ...prev,
         activeGroupId: groupId,
         board: prev.board?.group?.id === groupId ? prev.board : null,
         boardError: null,
+        weeklyBoard: prev.weeklyBoard?.group?.id === groupId ? prev.weeklyBoard : null,
+        weeklyBoardError: null,
       }));
-      void refreshActiveBoard({ groupId });
+      if (groupsBoardModeRef.current === 'weekly') {
+        void refreshWeeklyBoard(weeklyWeekStartRef.current, { groupId });
+      } else {
+        void refreshActiveBoard({ groupId });
+      }
     },
-    [refreshActiveBoard]
+    [refreshActiveBoard, refreshWeeklyBoard]
   );
 
   const createGroup = useCallback(
@@ -840,18 +1053,25 @@ export function useStudyTracker() {
       const out = await window.api.studyCreateGroup({ name });
       if (out?.state) applyStudyState(out.state, { allowTimer: false });
       if (out?.ok && out.group) {
+        activeGroupIdRef.current = out.group.id;
         setStudy((prev) => ({
           ...prev,
           activeGroupId: out.group!.id,
           board: null,
           boardError: null,
+          weeklyBoard: null,
+          weeklyBoardError: null,
         }));
-        void refreshActiveBoard({ silent: true, groupId: out.group.id });
+        if (groupsBoardModeRef.current === 'weekly') {
+          void refreshWeeklyBoard(weeklyWeekStartRef.current, { silent: true, groupId: out.group.id });
+        } else {
+          void refreshActiveBoard({ silent: true, groupId: out.group.id });
+        }
         showToast(`Created "${out.group.name}" · Code ${out.group.invite_code}`);
       }
       return out;
     },
-    [applyStudyState, refreshActiveBoard, showToast]
+    [applyStudyState, refreshActiveBoard, refreshWeeklyBoard, showToast]
   );
 
   const joinGroup = useCallback(
@@ -860,18 +1080,25 @@ export function useStudyTracker() {
       const out = await window.api.studyJoinGroup({ inviteCode });
       if (out?.state) applyStudyState(out.state, { allowTimer: false });
       if (out?.ok && out.group) {
+        activeGroupIdRef.current = out.group.id;
         setStudy((prev) => ({
           ...prev,
           activeGroupId: out.group!.id,
           board: null,
           boardError: null,
+          weeklyBoard: null,
+          weeklyBoardError: null,
         }));
-        void refreshActiveBoard({ silent: true, groupId: out.group.id });
+        if (groupsBoardModeRef.current === 'weekly') {
+          void refreshWeeklyBoard(weeklyWeekStartRef.current, { silent: true, groupId: out.group.id });
+        } else {
+          void refreshActiveBoard({ silent: true, groupId: out.group.id });
+        }
         showToast(`Joined "${out.group.name}"`);
       }
       return out;
     },
-    [applyStudyState, refreshActiveBoard, showToast]
+    [applyStudyState, refreshActiveBoard, refreshWeeklyBoard, showToast]
   );
 
   const leaveGroup = useCallback(
@@ -880,16 +1107,28 @@ export function useStudyTracker() {
       const res = await window.api.studyLeaveGroup(groupId);
       if (res?.state) applyStudyState(res.state, { allowTimer: false });
       if (res?.ok) {
-        setStudy((prev) => ({ ...prev, board: null, boardError: null }));
+        const nextActive = res.state?.activeGroupId || res.state?.groups?.[0]?.id || null;
+        activeGroupIdRef.current = nextActive;
+        setStudy((prev) => ({
+          ...prev,
+          board: null,
+          boardError: null,
+          weeklyBoard: null,
+          weeklyBoardError: null,
+        }));
         if (res.state?.groups?.length) {
-          void refreshActiveBoard({ silent: true, groupId: res.state.activeGroupId });
+          if (groupsBoardModeRef.current === 'weekly') {
+            void refreshWeeklyBoard(weeklyWeekStartRef.current, { silent: true, groupId: nextActive });
+          } else {
+            void refreshActiveBoard({ silent: true, groupId: nextActive });
+          }
         }
         showToast(`Left "${groupName}"`);
       } else {
         showToast(res?.error || 'Could not leave group.', 'error');
       }
     },
-    [applyStudyState, refreshActiveBoard, showToast]
+    [applyStudyState, refreshActiveBoard, refreshWeeklyBoard, showToast]
   );
 
   const updateDisplayName = useCallback(
@@ -899,13 +1138,17 @@ export function useStudyTracker() {
       if (res?.state) applyStudyState(res.state, { allowTimer: false });
       if (res?.ok) {
         if (studyRef.current.groups.length) {
-          void refreshActiveBoard({ silent: true });
+          if (groupsBoardModeRef.current === 'weekly') {
+            void refreshWeeklyBoard(weeklyWeekStartRef.current, { silent: true });
+          } else {
+            void refreshActiveBoard({ silent: true });
+          }
         }
         showToast('Display name updated');
       }
       return res;
     },
-    [applyStudyState, refreshActiveBoard, showToast]
+    [applyStudyState, refreshActiveBoard, refreshWeeklyBoard, showToast]
   );
 
   const editStudySession = useCallback(
@@ -955,6 +1198,10 @@ export function useStudyTracker() {
     showToast,
     refreshingCatalog,
     study,
+    groupsBoardMode,
+    changeGroupsBoardMode,
+    weeklyWeekStart,
+    changeWeeklyWeekStart,
     inFlightTimerSavesRef,
     entryModal,
     closeEntryModal: () => setEntryModal(null),
@@ -986,6 +1233,7 @@ export function useStudyTracker() {
     logStudySession,
     selectStudyGroup,
     refreshActiveBoard,
+    refreshWeeklyBoard,
     createGroup,
     joinGroup,
     leaveGroup,

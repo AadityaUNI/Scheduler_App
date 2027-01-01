@@ -66,8 +66,10 @@ describe('group-sync (@supabase/supabase-js)', () => {
     expect(typeof client.createStudyGroup).toBe('function');
     expect(typeof client.joinStudyGroup).toBe('function');
     expect(typeof client.syncStudyStatus).toBe('function');
+    expect(typeof client.syncStudyHistory).toBe('function');
     expect(typeof client.getMyGroups).toBe('function');
     expect(typeof client.getGroupBoard).toBe('function');
+    expect(typeof client.getGroupWeeklyBoard).toBe('function');
     expect(typeof client.leaveStudyGroup).toBe('function');
   });
 
@@ -343,5 +345,151 @@ describe('group-sync (@supabase/supabase-js)', () => {
     expect((G as Record<string, unknown>).buildHeaders).toBeUndefined();
     expect((G as Record<string, unknown>).isLegacyJwt).toBeUndefined();
     expect((SUPABASE_CONFIG as Record<string, unknown>).SCHEMA_SQL).toBeUndefined();
+  });
+
+  it('calls sync_study_history and get_group_weekly_board with exact RPC names, payloads, and response mapping', async () => {
+    const profile = sampleProfile();
+    const logs = [
+      { study_day: '2026-12-30', accumulated_seconds: 5400 },
+      { study_day: '2026-12-29', accumulated_seconds: 3600 },
+    ];
+    const weeklyBoardPayload = {
+      group: { id: 'group-uuid-1', name: 'HFT Prep', invite_code: 'K7M-4NP' },
+      week_start: '2026-12-28',
+      week_end: '2027-01-03',
+      members: [
+        {
+          user_id: profile.userId,
+          display_name: profile.displayName,
+          study_day: '2027-01-01',
+          accumulated_seconds: 1800,
+          status: 'idle',
+          started_at: null,
+          subject: '',
+        },
+      ],
+      logs: [
+        { user_id: profile.userId, study_day: '2026-12-29', accumulated_seconds: 3600 },
+      ],
+    };
+
+    const calls: Array<{ url: string; method: string; headers: Headers; body: Record<string, unknown> }> = [];
+    const fetchFn: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>;
+      calls.push({ url, method: init?.method || 'GET', headers, body });
+
+      if (url.endsWith('/sync_study_history')) return mockJsonResponse(200, { synced: 2 });
+      if (url.endsWith('/get_group_weekly_board')) return mockJsonResponse(200, weeklyBoardPayload);
+      return mockJsonResponse(404, { message: 'Unknown RPC' });
+    };
+
+    const client = G.createClient({ url: VALID_URL, anonKey: PUBLISHABLE_KEY }, { fetchFn });
+
+    const syncRes = await client.syncStudyHistory({ profile, logs });
+    expect(syncRes).toEqual({ synced: 2 });
+    expect(calls[0].url).toBe(`${VALID_URL}/rest/v1/rpc/sync_study_history`);
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].headers.get('apikey')).toBe(PUBLISHABLE_KEY);
+    expect(calls[0].body).toEqual({
+      p_user_id: profile.userId,
+      p_secret: profile.secret,
+      p_logs: logs,
+    });
+
+    const weeklyRes = await client.getGroupWeeklyBoard({
+      groupId: 'group-uuid-1',
+      profile,
+      weekStart: '2026-12-28',
+      weekEnd: '2027-01-03',
+    });
+    expect(weeklyRes).toEqual(weeklyBoardPayload);
+    expect(calls[1].url).toBe(`${VALID_URL}/rest/v1/rpc/get_group_weekly_board`);
+    expect(calls[1].method).toBe('POST');
+    expect(calls[1].headers.get('apikey')).toBe(PUBLISHABLE_KEY);
+    expect(calls[1].body).toEqual({
+      p_group_id: 'group-uuid-1',
+      p_user_id: profile.userId,
+      p_secret: profile.secret,
+      p_week_start: '2026-12-28',
+      p_week_end: '2027-01-03',
+    });
+  });
+
+  it('maps offline, timeout, and Postgres errors on syncStudyHistory and getGroupWeeklyBoard', async () => {
+    const profile = sampleProfile();
+
+    // Offline network error on syncStudyHistory
+    const offlineClient = G.createClient(
+      { url: VALID_URL, anonKey: PUBLISHABLE_KEY },
+      {
+        fetchFn: async () => {
+          throw new TypeError('fetch failed');
+        },
+      }
+    );
+    let syncErr: G.GroupSyncError | null = null;
+    try {
+      await offlineClient.syncStudyHistory({ profile, logs: [] });
+    } catch (err) {
+      syncErr = err as G.GroupSyncError;
+    }
+    expect(syncErr?.offline).toBe(true);
+
+    // Timeout on getGroupWeeklyBoard
+    const timeoutClient = G.createClient(
+      { url: VALID_URL, anonKey: PUBLISHABLE_KEY },
+      {
+        fetchFn: (_url, opts) =>
+          new Promise((_resolve, reject) => {
+            opts?.signal?.addEventListener(
+              'abort',
+              () => {
+                const err = new Error('Aborted');
+                err.name = 'AbortError';
+                reject(err);
+              },
+              { once: true }
+            );
+          }),
+        timeoutMs: 20,
+      }
+    );
+    let timeoutErr: G.GroupSyncError | null = null;
+    try {
+      await timeoutClient.getGroupWeeklyBoard({
+        groupId: 'g1',
+        profile,
+        weekStart: '2026-12-28',
+        weekEnd: '2027-01-03',
+      });
+    } catch (err) {
+      timeoutErr = err as G.GroupSyncError;
+    }
+    expect(timeoutErr?.offline).toBe(true);
+    expect(timeoutErr?.message).toMatch(/timed out/i);
+
+    // Postgres authorization error on getGroupWeeklyBoard
+    const authErrClient = G.createClient(
+      { url: VALID_URL, anonKey: PUBLISHABLE_KEY },
+      {
+        fetchFn: async () =>
+          mockJsonResponse(400, { code: 'P0001', message: 'You are not a member of this group.' }),
+      }
+    );
+    let pgErr: G.GroupSyncError | null = null;
+    try {
+      await authErrClient.getGroupWeeklyBoard({
+        groupId: 'g1',
+        profile,
+        weekStart: '2026-12-28',
+        weekEnd: '2027-01-03',
+      });
+    } catch (err) {
+      pgErr = err as G.GroupSyncError;
+    }
+    expect(pgErr?.offline).toBeFalsy();
+    expect(pgErr?.message).toBe('You are not a member of this group.');
   });
 });

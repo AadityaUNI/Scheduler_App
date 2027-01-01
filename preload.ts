@@ -51,6 +51,8 @@ const api: WindowApi = {
   studyLeaveGroup: (groupId?: string | null) => ipcRenderer.invoke('study:leaveGroup', groupId),
   studyRefreshGroups: () => ipcRenderer.invoke('study:refreshGroups'),
   studyGetBoard: (groupId?: string | null) => ipcRenderer.invoke('study:getBoard', groupId),
+  studyGetWeeklyBoard: (payload: { groupId?: string | null; weekStart: string }) =>
+    ipcRenderer.invoke('study:getWeeklyBoard', payload),
   onStudyChanged: (cb: (state: PublicStudyState) => void) => subscribe<PublicStudyState>('study:changed', cb),
 };
 

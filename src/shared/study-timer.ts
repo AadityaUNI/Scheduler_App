@@ -1,5 +1,9 @@
+import * as Logic from './logic';
 import type {
+  DailyStudyLog,
+  DailyStudyLogInput,
   FieldValidationResult,
+  GroupBoardMember,
   StudyGroup,
   StudySession,
   StudyStore,
@@ -9,10 +13,12 @@ import type {
   TimerState,
   TimerStatus,
   ValidationResult,
+  WeeklyMemberRow,
 } from './types';
 
 export const RESET_HOUR = 6;
 export const MAX_DAY_SECONDS = 24 * 3600;
+export const MAX_HISTORY_DAYS = 180;
 export const DISPLAY_NAME_MAX = 32;
 export const GROUP_NAME_MAX = 48;
 export const SUBJECT_MAX = 60;
@@ -116,10 +122,10 @@ function normalizeSession(raw: unknown): StudySession | null {
   };
 }
 
-export function normalizeTimer(raw: unknown, nowMs = Date.now(), resetHour = RESET_HOUR): TimerState {
-  if (!raw || typeof raw !== 'object') return emptyTimer(nowMs, resetHour);
+function parseTimerRaw(raw: unknown, nowMs = Date.now(), resetHour = RESET_HOUR): TimerState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyTimer(nowMs, resetHour);
   const r = raw as Record<string, unknown>;
-  const day = typeof r.day === 'string' && ISO_RE.test(r.day) ? r.day : studyDayKey(nowMs, resetHour);
+  const day = typeof r.day === 'string' && Logic.isValidISODate(r.day) ? r.day : studyDayKey(nowMs, resetHour);
   const status: TimerStatus = typeof r.status === 'string' && STATUSES.has(r.status as TimerStatus)
     ? (r.status as TimerStatus)
     : 'idle';
@@ -134,7 +140,7 @@ export function normalizeTimer(raw: unknown, nowMs = Date.now(), resetHour = RES
     ? r.sessions.map(normalizeSession).filter((x): x is StudySession => x !== null).slice(0, 100)
     : [];
 
-  const normalized: TimerState = {
+  return {
     day,
     dailySeconds: clampSeconds(r.dailySeconds),
     status: effectiveStatus,
@@ -144,7 +150,10 @@ export function normalizeTimer(raw: unknown, nowMs = Date.now(), resetHour = RES
     subject: cleanSubject(r.subject),
     sessions,
   };
-  return rolloverTimer(normalized, nowMs, resetHour);
+}
+
+export function normalizeTimer(raw: unknown, nowMs = Date.now(), resetHour = RESET_HOUR): TimerState {
+  return rolloverTimer(parseTimerRaw(raw, nowMs, resetHour), nowMs, resetHour);
 }
 
 // Ensures the timer belongs to the current 6:00 AM study day.
@@ -425,7 +434,7 @@ export function syncPayload(
   resetHour = RESET_HOUR
 ): SyncPayload {
   const t = rolloverTimer(timer, nowMs, resetHour);
-  const accumulated = clampSeconds(t.dailySeconds + (t.status === 'idle' ? 0 : t.sessionSeconds));
+  const accumulated = timerAccumulatedSeconds(t);
   return {
     display_name: String(displayName || '').trim().slice(0, DISPLAY_NAME_MAX) || 'Student',
     study_day: t.day,
@@ -436,6 +445,109 @@ export function syncPayload(
       : null,
     subject: t.subject || '',
   };
+}
+
+// ---------- Daily History & Weekly Aggregation ----------
+
+export function timerAccumulatedSeconds(timer: TimerState): number {
+  return clampSeconds(timer.dailySeconds + (timer.status === 'idle' ? 0 : timer.sessionSeconds));
+}
+
+export function finalizedDaySeconds(
+  timer: TimerState,
+  nowMs = Date.now(),
+  resetHour = RESET_HOUR
+): { day: string; seconds: number } {
+  const curDay = studyDayKey(nowMs, resetHour);
+  if (timer.day === curDay) {
+    return { day: timer.day, seconds: todayTotalSeconds(timer, nowMs, resetHour) };
+  }
+  const base = timerAccumulatedSeconds(timer);
+  if (
+    timer.status === 'studying'
+    && timer.startedAt !== null
+    && Number.isFinite(timer.startedAt)
+    && timer.startedAt <= nowMs
+    && (nowMs - timer.startedAt) <= MAX_DAY_SECONDS * 1000
+  ) {
+    const nextBoundary = Logic.isValidISODate(timer.day)
+      ? studyDayBoundaryMs(Logic.addDays(timer.day, 1), resetHour)
+      : NaN;
+    const end = Number.isFinite(nextBoundary) ? Math.min(nowMs, nextBoundary) : nowMs;
+    const extra = Math.max(0, Math.floor((end - timer.startedAt) / 1000));
+    return { day: timer.day, seconds: clampSeconds(base + extra) };
+  }
+  return { day: timer.day, seconds: base };
+}
+
+export function normalizeDailyHistory(raw: unknown, maxDays = MAX_HISTORY_DAYS): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries: Array<[string, number]> = [];
+  for (const [day, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Logic.isValidISODate(day)) continue;
+    if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+    entries.push([day, clampSeconds(val)]);
+  }
+  entries.sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0));
+  const out: Record<string, number> = {};
+  for (const [day, secs] of entries.slice(0, Math.max(0, maxDays))) {
+    out[day] = secs;
+  }
+  return out;
+}
+
+export function recordTimerInHistory(
+  history: Record<string, number> | undefined,
+  timer: TimerState,
+  nowMs = Date.now(),
+  resetHour = RESET_HOUR
+): Record<string, number> {
+  const next = normalizeDailyHistory(history);
+  if (!Logic.isValidISODate(timer.day)) return next;
+
+  const curDay = studyDayKey(nowMs, resetHour);
+  if (timer.day === curDay) {
+    const secs = timerAccumulatedSeconds(timer);
+    if (secs > 0 || Object.prototype.hasOwnProperty.call(next, timer.day)) {
+      next[timer.day] = secs;
+    }
+  } else {
+    const finalized = finalizedDaySeconds(timer, nowMs, resetHour);
+    if (finalized.seconds > 0 || Object.prototype.hasOwnProperty.call(next, finalized.day)) {
+      next[finalized.day] = finalized.seconds;
+    }
+  }
+  return normalizeDailyHistory(next);
+}
+
+export function historyLogEntries(
+  history: Record<string, number> | undefined,
+  timer: TimerState,
+  nowMs = Date.now(),
+  maxEntries = 90
+): DailyStudyLogInput[] {
+  const merged = normalizeDailyHistory(history);
+  const current = syncPayload(timer, undefined, nowMs);
+  if (current.accumulated_seconds > 0 || Object.prototype.hasOwnProperty.call(merged, current.study_day)) {
+    merged[current.study_day] = current.accumulated_seconds;
+  }
+  return Object.keys(merged)
+    .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))
+    .slice(0, Math.max(0, maxEntries))
+    .map((study_day) => ({
+      study_day,
+      accumulated_seconds: merged[study_day],
+    }));
+}
+
+export function weekDays(weekStartISO: string): string[] {
+  const base = Logic.isValidISODate(weekStartISO) ? weekStartISO : Logic.todayLocal();
+  const monday = Logic.weekStart(base);
+  const days: string[] = [];
+  for (let i = 0; i < 7; i++) {
+    days.push(Logic.addDays(monday, i));
+  }
+  return days;
 }
 
 // ---------- Group member live leaderboard ----------
@@ -490,6 +602,81 @@ export function sortMembers<T extends MemberStatusInput>(
     }))
     .sort((a, b) => {
       if (b.liveSeconds !== a.liveSeconds) return b.liveSeconds - a.liveSeconds;
+      const sa = STATUS_RANK[a.effectiveStatus] || 0;
+      const sb = STATUS_RANK[b.effectiveStatus] || 0;
+      if (sb !== sa) return sb - sa;
+      return String(a.display_name || '').localeCompare(String(b.display_name || ''), undefined, { sensitivity: 'base' });
+    });
+}
+
+export function buildWeeklyMemberRows(opts: {
+  members: GroupBoardMember[];
+  logs: DailyStudyLog[];
+  weekStart: string;
+  currentStudyDay: string;
+  nowMs?: number;
+  selfUserId?: string;
+  selfTimer?: TimerState;
+  selfDailyHistory?: Record<string, number>;
+}): WeeklyMemberRow[] {
+  const days = weekDays(opts.weekStart);
+  const nowMs = opts.nowMs ?? Date.now();
+  const logsMap: Record<string, Record<string, number>> = {};
+  for (const log of Array.isArray(opts.logs) ? opts.logs : []) {
+    if (!log || typeof log.user_id !== 'string' || typeof log.study_day !== 'string') continue;
+    if (!logsMap[log.user_id]) logsMap[log.user_id] = {};
+    logsMap[log.user_id][log.study_day] = clampSeconds(log.accumulated_seconds);
+  }
+
+  return (Array.isArray(opts.members) ? opts.members : [])
+    .map((member) => {
+      const isSelf = Boolean(opts.selfUserId && member.user_id === opts.selfUserId && opts.selfTimer);
+      const memberLogs = logsMap[member.user_id] || {};
+      const dailySecondsByDay: Record<string, number> = {};
+      let totalSeconds = 0;
+
+      for (const day of days) {
+        let secs = 0;
+        if (day === opts.currentStudyDay) {
+          secs = isSelf && opts.selfTimer
+            ? todayTotalSeconds(opts.selfTimer, nowMs)
+            : memberLiveSeconds(member, opts.currentStudyDay, nowMs);
+        } else {
+          if (Object.prototype.hasOwnProperty.call(memberLogs, day)) {
+            secs = memberLogs[day];
+          } else if (member.study_day === day) {
+            secs = clampSeconds(member.accumulated_seconds);
+          }
+          if (isSelf && opts.selfDailyHistory && Object.prototype.hasOwnProperty.call(opts.selfDailyHistory, day)) {
+            secs = clampSeconds(opts.selfDailyHistory[day]);
+          }
+        }
+        dailySecondsByDay[day] = secs;
+        totalSeconds += secs;
+      }
+
+      let effectiveStatus: TimerStatus;
+      let subject: string;
+      if (isSelf && opts.selfTimer) {
+        const selfRolled = rolloverTimer(opts.selfTimer, nowMs);
+        effectiveStatus = selfRolled.day === opts.currentStudyDay ? selfRolled.status : 'idle';
+        subject = selfRolled.day === opts.currentStudyDay ? selfRolled.subject : '';
+      } else {
+        effectiveStatus = memberEffectiveStatus(member, opts.currentStudyDay);
+        subject = member.subject || '';
+      }
+
+      return {
+        user_id: member.user_id,
+        display_name: member.display_name,
+        effectiveStatus,
+        subject,
+        dailySecondsByDay,
+        totalSeconds,
+      };
+    })
+    .sort((a, b) => {
+      if (b.totalSeconds !== a.totalSeconds) return b.totalSeconds - a.totalSeconds;
       const sa = STATUS_RANK[a.effectiveStatus] || 0;
       const sb = STATUS_RANK[b.effectiveStatus] || 0;
       if (sb !== sa) return sb - sa;
@@ -635,6 +822,7 @@ export function emptyStudyStore(nowMs = Date.now()): StudyStore {
     timer: emptyTimer(nowMs),
     activeGroupId: null,
     groups: [],
+    dailyHistory: {},
     pendingSync: false,
     lastSyncedAt: null,
   };
@@ -644,9 +832,9 @@ export function emptyStudyStore(nowMs = Date.now()): StudyStore {
 export function normalizeStudyStore(
   raw: unknown,
   nowMs = Date.now()
-): { store: StudyStore; needsSave: boolean } {
+): { store: StudyStore; needsSave: boolean; rolledOver: boolean } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { store: emptyStudyStore(nowMs), needsSave: true };
+    return { store: emptyStudyStore(nowMs), needsSave: true, rolledOver: false };
   }
   const obj = raw as Record<string, unknown>;
   const p = obj.profile && typeof obj.profile === 'object' ? (obj.profile as Record<string, unknown>) : {};
@@ -671,7 +859,25 @@ export function normalizeStudyStore(
       ? obj.activeGroupId
       : groups[0]?.id || null;
 
+  const rawTimerObj = obj.timer && typeof obj.timer === 'object' && !Array.isArray(obj.timer)
+    ? (obj.timer as Record<string, unknown>)
+    : null;
+  const rawTimerDay = rawTimerObj && typeof rawTimerObj.day === 'string' && Logic.isValidISODate(rawTimerObj.day)
+    ? rawTimerObj.day
+    : null;
+
+  let dailyHistory = normalizeDailyHistory(obj.dailyHistory);
+  if (rawTimerDay) {
+    const preRollover = parseTimerRaw(obj.timer, nowMs, RESET_HOUR);
+    if (preRollover.day !== studyDayKey(nowMs, RESET_HOUR)) {
+      dailyHistory = recordTimerInHistory(dailyHistory, preRollover, nowMs, RESET_HOUR);
+    }
+  }
+
   const timer = normalizeTimer(obj.timer, nowMs);
+  dailyHistory = recordTimerInHistory(dailyHistory, timer, nowMs, RESET_HOUR);
+  const rolledOver = Boolean(rawTimerDay && rawTimerDay !== timer.day);
+
   const store: StudyStore = {
     profile: {
       userId: hasUserId ? (p.userId as string) : randomUuid(),
@@ -681,11 +887,12 @@ export function normalizeStudyStore(
     timer,
     activeGroupId,
     groups,
+    dailyHistory,
     pendingSync: Boolean(obj.pendingSync) && groups.length > 0,
     lastSyncedAt: typeof obj.lastSyncedAt === 'string' ? obj.lastSyncedAt : null,
   };
   if (obj.supabaseOverride !== undefined) {
     store.supabaseOverride = obj.supabaseOverride;
   }
-  return { store, needsSave: !hasUserId || !hasSecret };
+  return { store, needsSave: !hasUserId || !hasSecret, rolledOver };
 }
