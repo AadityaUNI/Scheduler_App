@@ -415,4 +415,44 @@ describe('Groups tab Weekly view UI', () => {
     const table = await screen.findByRole('table', { name: 'Weekly group study hours' });
     expect(within(table).getByText('Aaditya')).toBeInTheDocument();
   });
+
+  it('allows typing spaces in the Groups study subject input and trims cleanly on blur', async () => {
+    const studyState = makeStudyState();
+    const studySaveTimer = vi.fn(async (timer) => ({ ok: true, state: { ...studyState, timer } }));
+    const api: WindowApi = {
+      platform: 'win32',
+      loadData: vi.fn(async () => ({ data: Logic.emptyData(), notice: null, path: null })),
+      saveData: vi.fn(async () => ({ ok: true as const })),
+      onDataChanged: vi.fn(() => () => {}),
+      studyLoad: vi.fn(async () => studyState),
+      studySaveTimer,
+      studyGetBoard: vi.fn(async () => ({
+        ok: true,
+        board: { group: { id: 'g1', name: 'HFT Prep', invite_code: 'K7M-4NP' }, members: [] },
+        state: studyState,
+      })),
+      onStudyChanged: vi.fn(() => () => {}),
+    };
+    window.api = api;
+
+    render(<App />);
+    await waitFor(() => expect(api.studyLoad).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Groups' }));
+    const input = document.getElementById('study-subject-input') as HTMLInputElement;
+    expect(input).toBeInTheDocument();
+
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'Linear ' } });
+    expect(input.value).toBe('Linear ');
+
+    fireEvent.change(input, { target: { value: 'Linear Algebra  ' } });
+    expect(input.value).toBe('Linear Algebra  ');
+
+    fireEvent.blur(input);
+    expect(input.value).toBe('Linear Algebra');
+    await waitFor(() =>
+      expect(studySaveTimer).toHaveBeenCalledWith(expect.objectContaining({ subject: 'Linear Algebra' }))
+    );
+  });
 });

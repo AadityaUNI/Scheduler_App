@@ -148,6 +148,7 @@ export function useStudyTracker() {
   const inFlightTimerSavesRef = useRef(0);
   const subjectFocusedRef = useRef(false);
   const subjectDraftRef = useRef('');
+  const [subjectDraft, setSubjectDraft] = useState('');
   const subjectSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastZoomRef = useRef<number | null>(null);
   const zoomToastIdRef = useRef<string | null>(null);
@@ -538,6 +539,7 @@ export function useStudyTracker() {
         }
         applyStudyState(s);
         subjectDraftRef.current = s?.timer?.subject || '';
+        setSubjectDraft(s?.timer?.subject || '');
       }
     })();
 
@@ -932,23 +934,35 @@ export function useStudyTracker() {
     }
   }, []);
 
+  // Sync subject draft from external timer updates when the input is idle.
+  useEffect(() => {
+    if (!subjectFocusedRef.current && subjectSaveTimerRef.current === null) {
+      subjectDraftRef.current = study.timer.subject;
+      setSubjectDraft(study.timer.subject);
+    }
+  }, [study.timer.subject]);
+
   const handleSubjectFocus = useCallback((focused: boolean) => {
     subjectFocusedRef.current = focused;
-    if (!focused && subjectSaveTimerRef.current) {
+    if (!focused) {
+      const hadPending = subjectSaveTimerRef.current !== null;
       clearPendingSubjectSave();
       const nowMs = Date.now();
       const next = StudyTimer.setTimerSubject(studyRef.current.timer, subjectDraftRef.current, nowMs);
-      setStudy((prev) => ({ ...prev, timer: next }));
-      void saveStudyTimer(next);
+      subjectDraftRef.current = next.subject;
+      setSubjectDraft(next.subject);
+      if (hadPending || next.subject !== studyRef.current.timer.subject) {
+        setStudy((prev) => ({ ...prev, timer: next }));
+        void saveStudyTimer(next);
+      }
     }
   }, [clearPendingSubjectSave, saveStudyTimer]);
 
   const handleSubjectChange = useCallback(
     (value: string) => {
-      subjectDraftRef.current = value;
-      const nowMs = Date.now();
-      const next = StudyTimer.setTimerSubject(studyRef.current.timer, value, nowMs);
-      setStudy((prev) => ({ ...prev, timer: next }));
+      const raw = value.slice(0, StudyTimer.SUBJECT_MAX);
+      subjectDraftRef.current = raw;
+      setSubjectDraft(raw);
       clearPendingSubjectSave();
       subjectSaveTimerRef.current = setTimeout(() => {
         subjectSaveTimerRef.current = null;
@@ -987,6 +1001,8 @@ export function useStudyTracker() {
     const nowMs = Date.now();
     const base = StudyTimer.setTimerSubject(studyRef.current.timer, subjectDraftRef.current, nowMs);
     const next = StudyTimer.startTimer(base, {}, nowMs);
+    subjectDraftRef.current = next.subject;
+    setSubjectDraft(next.subject);
     setStudy((prev) => ({ ...prev, timer: next }));
     void saveStudyTimer(next);
   }, [clearPendingSubjectSave, saveStudyTimer]);
@@ -996,6 +1012,8 @@ export function useStudyTracker() {
     const nowMs = Date.now();
     const base = StudyTimer.setTimerSubject(studyRef.current.timer, subjectDraftRef.current, nowMs);
     const next = StudyTimer.pauseTimer(base, nowMs);
+    subjectDraftRef.current = next.subject;
+    setSubjectDraft(next.subject);
     setStudy((prev) => ({ ...prev, timer: next }));
     void saveStudyTimer(next);
   }, [clearPendingSubjectSave, saveStudyTimer]);
@@ -1005,6 +1023,8 @@ export function useStudyTracker() {
     const nowMs = Date.now();
     const base = StudyTimer.setTimerSubject(studyRef.current.timer, subjectDraftRef.current, nowMs);
     const next = StudyTimer.resumeTimer(base, nowMs);
+    subjectDraftRef.current = next.subject;
+    setSubjectDraft(next.subject);
     setStudy((prev) => ({ ...prev, timer: next }));
     void saveStudyTimer(next);
   }, [clearPendingSubjectSave, saveStudyTimer]);
@@ -1014,6 +1034,8 @@ export function useStudyTracker() {
     const nowMs = Date.now();
     const base = StudyTimer.setTimerSubject(studyRef.current.timer, subjectDraftRef.current, nowMs);
     const { timer: next, session } = StudyTimer.stopTimer(base, {}, nowMs);
+    subjectDraftRef.current = next.subject;
+    setSubjectDraft(next.subject);
     setStudy((prev) => ({ ...prev, timer: next }));
     void saveStudyTimer(next);
     if (session && session.seconds >= 60) {
@@ -1228,6 +1250,7 @@ export function useStudyTracker() {
     pauseStudy,
     resumeStudy,
     stopStudy,
+    subjectDraft,
     handleSubjectFocus,
     handleSubjectChange,
     logStudySession,

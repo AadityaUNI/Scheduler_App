@@ -220,6 +220,7 @@ export function App() {
             onPause={tracker.pauseStudy}
             onResume={tracker.resumeStudy}
             onStop={tracker.stopStudy}
+            subjectDraft={tracker.subjectDraft}
             onSubjectFocus={tracker.handleSubjectFocus}
             onSubjectChange={tracker.handleSubjectChange}
             onLogSession={tracker.logStudySession}

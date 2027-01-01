@@ -75,6 +75,7 @@ export interface GroupsViewProps {
   onPause: () => void;
   onResume: () => void;
   onStop: () => void;
+  subjectDraft?: string;
   onSubjectFocus: (focused: boolean) => void;
   onSubjectChange: (subject: string) => void;
   onLogSession: (session: StudySession) => void;
@@ -105,6 +106,7 @@ export function GroupsView({
   onPause,
   onResume,
   onStop,
+  subjectDraft,
   onSubjectFocus,
   onSubjectChange,
   onLogSession,
@@ -297,7 +299,7 @@ export function GroupsView({
                 maxLength={StudyTimer.SUBJECT_MAX}
                 list="study-subject-list"
                 placeholder="What are you studying? (optional)"
-                value={timer.subject || ''}
+                value={subjectDraft ?? timer.subject ?? ''}
                 autoComplete="off"
                 onFocus={() => onSubjectFocus(true)}
                 onBlur={() => onSubjectFocus(false)}
