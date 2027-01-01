@@ -45,3 +45,7 @@ body.phone {
   .phone .ib:hover { background: transparent; color: var(--muted); }
   .phone .ib:active { background: var(--surface-2); color: var(--text); }
 }
+
+.phone .add { margin: 0 10px 8px; padding: 4px 4px 4px 14px; border-radius: 12px; }
+.phone .add input { height: 40px; font-size: 16px; }
+.phone .task-row .tick { margin-top: 0; }

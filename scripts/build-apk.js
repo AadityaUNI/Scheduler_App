@@ -91,7 +91,7 @@ console.log(`Android SDK: ${sdk}\nJava:        ${java}`);
 
 // ---------- Build ----------
 
-run('node scripts/build-web.js');
+run('npm run build:web');
 
 if (!fs.existsSync(android)) {
   run('npx cap add android', { env });

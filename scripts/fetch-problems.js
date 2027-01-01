@@ -2,7 +2,7 @@
 // ships inside the app: src/data/catalog.json. Run with `npm run catalog`.
 const fs = require('fs');
 const path = require('path');
-const Catalog = require('../src/catalog.js');
+const Catalog = require('../dist-electron/src/shared/catalog.js');
 
 async function getJson(url) {
   const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (study-tracker)' } });

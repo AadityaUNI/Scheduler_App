@@ -10,22 +10,9 @@
   <link rel="stylesheet" href="mobile.css">
 </head>
 <body class="phone">
-  <header class="bar">
-    <button type="button" class="ib" data-action="prev" aria-label="Previous day" title="Previous day"></button>
-    <div class="day" id="day" aria-live="polite"></div>
-    <button type="button" class="ib" data-action="next" aria-label="Next day" title="Next day"></button>
-    <div class="bar-fill"></div>
-    <button type="button" class="ib" data-action="menu" id="menu-btn" aria-label="Options" title="Options" aria-haspopup="true" aria-expanded="false"></button>
-  </header>
-
-  <div class="menu" id="menu" role="menu" hidden></div>
-
-  <main class="list" id="list"></main>
-
-  <footer class="foot" id="foot"></footer>
-
-  <script src="logic.js"></script>
+  <div id="widget-root"></div>
+  <script src="capacitor.js"></script>
   <script src="web-api.js"></script>
-  <script src="widget.js"></script>
+  <script defer src="widget.js"></script>
 </body>
 </html>

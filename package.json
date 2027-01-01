@@ -8,11 +8,17 @@
   "license": "UNLICENSED",
   "private": true,
   "scripts": {
-    "start": "electron .",
-    "test": "node --test \"test/*.test.js\"",
-    "dist": "electron-builder --win portable --x64",
-    "catalog": "node scripts/fetch-problems.js",
-    "build:web": "node scripts/build-web.js",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.preload.json --noEmit",
+    "build:electron": "tsc -p tsconfig.electron.json && tsc -p tsconfig.preload.json",
+    "build:renderer": "node scripts/build-renderer.mjs",
+    "build": "npm run build:electron && npm run build:renderer",
+    "start": "npm run build && electron .",
+    "test": "vitest run",
+    "dist": "npm run build && electron-builder --win portable --x64",
+    "dist:mac": "npm run build && electron-builder --mac --arm64 --x64",
+    "dist:all": "npm run build && electron-builder --win portable --mac --x64 --arm64",
+    "catalog": "npm run build:electron && node scripts/fetch-problems.js",
+    "build:web": "npm run build && node scripts/build-web.js",
     "apk": "node scripts/build-apk.js"
   },
   "build": {
@@ -21,7 +27,9 @@
     "files": [
       "main.js",
       "preload.js",
-      "src/**/*",
+      "dist-electron/**/*",
+      "dist-renderer/**/*",
+      "src/data/catalog.json",
       "package.json"
     ],
     "win": {
@@ -38,15 +46,52 @@
     "portable": {
       "artifactName": "StudyTracker.exe"
     },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.png"
+    },
     "directories": {
       "output": "dist"
     }
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.0"
   },
   "devDependencies": {
     "@capacitor/android": "^8.6.3",
     "@capacitor/cli": "^8.6.3",
     "@capacitor/core": "^8.6.3",
+    "@testing-library/jest-dom": "^6.6.0",
+    "@testing-library/react": "^16.1.0",
+    "@testing-library/user-event": "^14.6.0",
+    "@types/node": "^20.17.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.0",
     "electron": "^44.7.2",
-    "electron-builder": "^26.15.3"
+    "electron-builder": "^26.15.3",
+    "jsdom": "^25.0.1",
+    "lucide-react": "^0.475.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.7.0",
+    "vite": "^5.4.0",
+    "vitest": "^2.1.8"
   }
 }
